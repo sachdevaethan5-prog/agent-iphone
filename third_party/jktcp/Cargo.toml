@@ -1,0 +1,34 @@
+# jktcp 0.1.8 by Jackson Coxson (https://github.com/jkcoxson/jktcp), MIT License, see LICENSE.
+# Changed on 2026-12-25 by sachdevaethan5-prog: data or a goodbye for a connection that's closed here is
+# answered with a reset (`Adapter::reset` in src/adapter.rs). Without it the phone goes on sending, and
+# its log service gave nobody a line meanwhile.
+# The tests in src/lib.rs are left out: they need a network adapter of their own, and administrator rights.
+[package]
+name = "jktcp"
+version = "0.1.8"
+edition = "2024"
+license = "MIT"
+description = "A userspace TCP stack that runs over any async read/write transport"
+authors = ["Jackson Coxson"]
+repository = "https://github.com/jkcoxson/jktcp"
+publish = false
+
+[dependencies]
+tokio = { version = "1", default-features = false, features = [
+  "io-util",
+  "sync",
+  "macros",
+] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+tracing = "0.1"
+rand = "0.9"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["fs", "rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
+
+[features]
+default = ["pcap"]
+pcap = []

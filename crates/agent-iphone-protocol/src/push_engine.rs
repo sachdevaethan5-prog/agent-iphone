@@ -1,3 +1,6 @@
+// Changed on 2026-12-26 by sachdevaethan5-prog, from agent-iphone 0.4.31: the phone also says when it's put on
+// a charger or taken off it, for `status_bar.rs`.
+
 //! CoreDevice 699.2 Darwin Push Engine for SpringBoard lock/blanked-screen state tracking.
 //!
 //! Tracks live Darwin notifications (`com.apple.springboard.lockstate`,
@@ -24,6 +27,8 @@ pub const DARWIN_NOTIFY_FRONTMOST_APP_CHANGED: &str =
 pub const DARWIN_NOTIFY_APP_INSTALLED: &str = "com.apple.mobile.application_installed";
 /// Canonical Darwin notification for hardware ringer / silent switch transitions.
 pub const DARWIN_NOTIFY_RINGER_STATE: &str = "com.apple.springboard.ringerstate";
+/// `kIOPSNotifyPowerSource`: on a charger, or off it.
+pub const DARWIN_NOTIFY_POWER_SOURCE: &str = "com.apple.system.powersources.source";
 
 /// CoreDevice 699.2 (iOS 27.3+) feature: push stream for display geometry/orientation/backlight updates.
 pub const COREDEVICE_FEATURE_DISPLAY_INFO_UPDATES: &str =
@@ -320,6 +325,7 @@ impl DarwinPushEngine {
             DARWIN_NOTIFY_FRONTMOST_APP_CHANGED,
             DARWIN_NOTIFY_APP_INSTALLED,
             DARWIN_NOTIFY_RINGER_STATE,
+            DARWIN_NOTIFY_POWER_SOURCE,
         ]
     }
 

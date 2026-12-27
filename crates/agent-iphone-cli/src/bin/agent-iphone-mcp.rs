@@ -1,3 +1,5 @@
+// Changed on 2026-12-24 by sachdevaethan5-prog, from agent-iphone 0.4.31: AGENT_IPHONE_TIMING_FILE.
+
 //! Dedicated `agent-iphone-mcp` stdio server binary (drop-in replacement for Python `agent-iphone-mcp`).
 
 #![forbid(unsafe_code)]
@@ -15,10 +17,13 @@ use agent_iphone_mcp::{
     HttpMcpConfig, McpServer, SchemaProfile, ToolProfile, serve_http, validate_catalog,
 };
 use agent_iphone_protocol::{
-    PairingSecret, RelayMcpHandler, WanRelayBridgeConfig, WanRelayMuxBridge,
+    PairingSecret, RelayMcpHandler, TIMING, WanRelayBridgeConfig, WanRelayMuxBridge,
 };
 use anyhow::Result;
 use clap::Parser;
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -169,10 +174,35 @@ fn main() -> Result<()> {
         .block_on(Box::pin(async_main()))
 }
 
+/// Adds the [`TIMING`] lines, and nothing else, to the end of `file`.
+fn timing_log<S>(file: Option<std::ffi::OsString>) -> Option<impl Layer<S>>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    let file = file.filter(|f| !f.is_empty())?;
+    let file = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(file)
+        .inspect_err(|e| eprintln!("AGENT_IPHONE_TIMING_FILE can't be written: {e}"))
+        .ok()?;
+    let lines = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_level(false)
+        .with_target(false)
+        .with_writer(std::sync::Mutex::new(file));
+    let only = tracing_subscriber::filter::filter_fn(|m| m.is_event() && m.target() == TIMING);
+    Some(lines.with_filter(only))
+}
+
 async fn async_main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    let started = std::time::Instant::now();
+    let log = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
+        .with_filter(tracing_subscriber::EnvFilter::from_default_env());
+    tracing_subscriber::registry()
+        .with(log)
+        .with(timing_log(std::env::var_os("AGENT_IPHONE_TIMING_FILE")))
         .init();
 
     let args = McpCli::parse();
@@ -443,6 +473,8 @@ async fn async_main() -> Result<()> {
         serve_http(server, cfg).await?;
         return Ok(());
     }
+    // Without what the system took before that, to load and check the program.
+    tracing::debug!(target: TIMING, "part engine start {} ms", started.elapsed().as_millis());
     server.run_stdio().await?;
     Ok(())
 }
@@ -450,6 +482,31 @@ async fn async_main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_timing_file_gets_the_timing_lines_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("timing.txt");
+        for round in 1..=2 {
+            let log = tracing_subscriber::registry().with(timing_log(Some(file.clone().into())));
+            tracing::subscriber::with_default(log, || {
+                let _span =
+                    tracing::info_span!(target: TIMING, "call", text = "a private word").entered();
+                tracing::debug!(target: TIMING, "look whole after {round} ms: nothing moved");
+                tracing::error!("a private word");
+            });
+        }
+        let said = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<_> = said.lines().collect();
+        assert_eq!(lines.len(), 2, "the second run adds to it: {said}");
+        assert!(lines[1].ends_with(" look whole after 2 ms: nothing moved"));
+        assert!(!said.contains("private"), "{said}");
+
+        // Off unless it's set.
+        for off in [None, Some("".into())] {
+            assert!(timing_log::<tracing_subscriber::Registry>(off).is_none());
+        }
+    }
 
     #[test]
     fn mcp_cli_parses_require_passkey_and_wan_relay_flags() {

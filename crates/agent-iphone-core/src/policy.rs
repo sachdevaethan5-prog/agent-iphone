@@ -1,3 +1,5 @@
+// Changed on 2026-12-24 by sachdevaethan5-prog, from agent-iphone 0.4.31: `scroll_page` needs control.
+
 //! Platform-neutral safety & access-control policy.
 //!
 //! Includes:
@@ -60,6 +62,7 @@ pub const MUTATING_ACTIONS: &[&str] = &[
     "push_file",
     "ax_press",
     "ax_action",
+    "scroll_page",
     "handle_alert",
     "clipboard_set",
     "set_clipboard",

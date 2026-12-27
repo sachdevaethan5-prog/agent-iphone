@@ -1,3 +1,8 @@
+// Changed on 2026-12-24 by sachdevaethan5-prog, from agent-iphone 0.4.31, for `live.rs`: whoever watches
+// the stream can ask for a whole picture without the session (`KeyframeAsk`), pictures are put together by
+// `PictureFeed` there, nobody who watches gets a new whole one every 3 seconds for no reason, and how
+// long starting takes is noted.
+
 //! Live CoreDevice `DisplayService` screen-sharing negotiation, HID auth gate,
 //! and zero-ffmpeg HEVC RTP → ISO-BMFF MP4 recorder.
 
@@ -22,11 +27,13 @@ use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use crate::error::{ProtocolError, ProtocolResult};
+use crate::live::PictureFeed;
 use crate::motion_meter::{MotionMeter, MotionReading};
 use crate::mp4::{
     DEFAULT_TIMESCALE, Mp4Writer, ParameterSets, guarded_rtp_timestamp_delta, is_keyframe_nal,
     nal_type, sample_from_nals, split_annex_b_nals, ticks_from_duration,
 };
+use crate::session::Laps;
 use crate::verified_input::{HidWarmupPolicy, HidWarmupReceipt, wait_for_hid_warmup};
 
 fn now_unix_ms() -> u64 {
@@ -1160,6 +1167,20 @@ pub struct LiveHevcFrame {
     pub annex_b: Vec<u8>,
 }
 
+/// Asks the phone for a whole picture. It works while the session is busy with something else.
+#[derive(Debug, Clone, Default)]
+pub struct KeyframeAsk {
+    requested: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl KeyframeAsk {
+    pub fn ask(&self) {
+        self.requested.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
 /// One live CoreDevice system audio RTP packet emitted by `DisplayService` (`audio_udp`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveAudioPacket {
@@ -1398,7 +1419,8 @@ impl HidAuthGate {
 
             let t_video = tokio::spawn(async move {
                 let mut tx = Some(first_rtp_tx);
-                let mut depacketizer = HevcDepacketizer::new();
+                let mut feed = PictureFeed::default();
+                let mut laps = Laps::start();
                 let mut motion_meter = MotionMeter::default();
                 let mut rctl_watchdog = RctlFreezeWatchdog::default();
                 let mut keyframe_watchdog =
@@ -1416,17 +1438,21 @@ impl HidAuthGate {
 
                 loop {
                     let now = Instant::now();
-                    if kf_req_bg.swap(false, Ordering::AcqRel)
-                        && last_on_demand_fir_at
-                            .map(|t| {
-                                now.saturating_duration_since(t) >= ON_DEMAND_KEYFRAME_COOLDOWN
-                            })
-                            .unwrap_or(true)
+                    // Too soon after the last one, it waits. It used to be forgotten, and whoever
+                    // asked then waited for good.
+                    if last_on_demand_fir_at.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= ON_DEMAND_KEYFRAME_COOLDOWN
+                    }) && kf_req_bg.swap(false, Ordering::AcqRel)
                         && let Some(kf_req) = rtcp_stats.build_pli_fir_packet(now)
                     {
                         last_on_demand_fir_at = Some(now);
                         last_periodic_fir_at = now;
                         debug!("video stream requesting on-demand IDR keyframe via PLI+FIR");
+                        let _ = video_udp.send_to(peer_port, kf_req).await;
+                    }
+                    if feed.asks(now)
+                        && let Some(kf_req) = rtcp_stats.build_pli_fir_packet(now)
+                    {
                         let _ = video_udp.send_to(peer_port, kf_req).await;
                     }
                     if now.saturating_duration_since(last_rctl_sent) >= VIDEO_RCTL_INTERVAL {
@@ -1439,8 +1465,10 @@ impl HidAuthGate {
                         last_liveness_sent = now;
                         let liveness = rtcp_stats.build_liveness_packet(now);
                         let _ = video_udp.send_to(peer_port, liveness).await;
-                        let needs_periodic_kf = now.saturating_duration_since(last_keyframe_at)
-                            >= PERIODIC_RECORDING_KEYFRAME_INTERVAL
+                        // Whoever watches asks when they need one.
+                        let needs_periodic_kf = video_tx_bg.receiver_count() == 0
+                            && now.saturating_duration_since(last_keyframe_at)
+                                >= PERIODIC_RECORDING_KEYFRAME_INTERVAL
                             && now.saturating_duration_since(last_periodic_fir_at)
                                 >= PERIODIC_RECORDING_KEYFRAME_INTERVAL;
                         if (rtcp_stats.should_send_stall_recovery(now) || needs_periodic_kf)
@@ -1466,6 +1494,7 @@ impl HidAuthGate {
                                 peer_port = dg.source_port;
                             }
                             if is_rtcp(&dg.data) {
+                                feed.report(&dg.data);
                                 if let Some(sr_ssrc) = rtcp_stats.on_rtcp_packet(&dg.data, recv_now)
                                     && sr_ssrc != 0
                                     && let Some(ref slot) = video_remote_ssrc_slot
@@ -1494,6 +1523,9 @@ impl HidAuthGate {
                                 continue;
                             };
                             packets += 1;
+                            if packets == 1 {
+                                laps.done("first packet");
+                            }
                             if pkt.ssrc != 0
                                 && let Some(ref slot) = video_remote_ssrc_slot
                             {
@@ -1513,22 +1545,10 @@ impl HidAuthGate {
                                     }
                                 }
                             }
-                            if rtcp_stats.on_rtp_packet(pkt.ssrc, pkt.sequence_number, recv_now)
-                                && let Some(kf_req) = rtcp_stats.build_pli_fir_packet(recv_now)
-                            {
-                                debug!("RTP sequence discontinuity detected; sending PLI+FIR");
-                                let _ = video_udp.send_to(peer_port, kf_req).await;
-                            }
-                            if pkt.marker {
-                                let ack = build_frame_ack(local_ssrc, pkt.timestamp);
-                                let _ = video_udp.send_to(peer_port, ack).await;
-                            }
+                            rtcp_stats.on_rtp_packet(pkt.ssrc, pkt.sequence_number, recv_now);
                             if rctl_watchdog.record_packet(pkt.timestamp) {
-                                depacketizer = HevcDepacketizer::new();
+                                feed.start_over(recv_now);
                                 rctl_watchdog.mark_recovered();
-                                if let Some(kf_req) = rtcp_stats.build_pli_fir_packet(recv_now) {
-                                    let _ = video_udp.send_to(peer_port, kf_req).await;
-                                }
                                 if let Ok(mut h) = health_bg.lock() {
                                     h.rctl_recoveries = rctl_watchdog.recoveries();
                                     h.watchdog_warning = Some(format!(
@@ -1536,54 +1556,66 @@ impl HidAuthGate {
                                     ));
                                 }
                             }
-                            depacketizer.push(pkt.sequence_number, pkt.timestamp, pkt.payload);
-                            let annex_b = depacketizer.take_output();
-                            if annex_b.is_empty() {
-                                continue;
+                            let done = feed.packet(
+                                pkt.sequence_number,
+                                pkt.timestamp,
+                                pkt.marker,
+                                pkt.payload,
+                                recv_now,
+                            );
+                            // Not for one that isn't complete: the phone builds on what it knows is here.
+                            if pkt.marker && !feed.is_broken() {
+                                let ack = build_frame_ack(local_ssrc, pkt.timestamp);
+                                let _ = video_udp.send_to(peer_port, ack).await;
                             }
-                            let nals = split_annex_b_nals(&annex_b);
-                            let _ = refresh_parameter_sets(&mut params, &nals);
-                            let is_key = nals
-                                .iter()
-                                .any(|n| n.len() >= 2 && is_keyframe_nal(nal_type(n)));
-                            let sample_len: usize = nals.iter().map(|n| n.len()).sum();
-                            if sample_len == 0 {
-                                continue;
-                            }
-                            frame_seq += 1;
-                            rctl_watchdog.record_frame();
-                            rtcp_stats.on_frame_emitted(recv_now);
-                            keyframe_watchdog.record_frame(is_key, recv_now);
-                            let motion = motion_meter.observe(sample_len, is_key);
-                            if let Ok(mut h) = health_bg.lock() {
-                                h.stream_alive = true;
-                                h.last_frame_unix_ms = Some(now_unix_ms());
-                                if is_key {
-                                    h.keyframes_seen = h.keyframes_seen.saturating_add(1);
+                            for (rtp_timestamp, annex_b) in done {
+                                let nals = split_annex_b_nals(&annex_b);
+                                let _ = refresh_parameter_sets(&mut params, &nals);
+                                let is_key = nals
+                                    .iter()
+                                    .any(|n| n.len() >= 2 && is_keyframe_nal(nal_type(n)));
+                                let sample_len: usize = nals.iter().map(|n| n.len()).sum();
+                                frame_seq += 1;
+                                if frame_seq == 1 {
+                                    laps.done("first picture");
                                 }
-                                h.motion_settled = motion_meter.is_settled();
-                                h.motion_floor_bytes = motion.floor_bytes;
-                                h.last_motion = Some(motion);
-                                h.rctl_recoveries = rctl_watchdog.recoveries();
-                            }
-                            if is_key || video_tx_bg.receiver_count() > 0 {
-                                let framed =
-                                    ensure_annex_b_parameter_sets(&nals, params.as_ref(), is_key);
-                                let live_frame = LiveHevcFrame {
-                                    seq: frame_seq,
-                                    rtp_timestamp: pkt.timestamp,
-                                    is_keyframe: is_key,
-                                    width: params.as_ref().map(ParameterSets::width),
-                                    height: params.as_ref().map(ParameterSets::height),
-                                    annex_b: framed,
-                                };
-                                if is_key {
-                                    last_keyframe_at = recv_now;
-                                    if let Ok(mut slot) = latest_kf_bg.lock() {
-                                        *slot = Some(live_frame.clone());
+                                rctl_watchdog.record_frame();
+                                rtcp_stats.on_frame_emitted(recv_now);
+                                keyframe_watchdog.record_frame(is_key, recv_now);
+                                let motion = motion_meter.observe(sample_len, is_key);
+                                if let Ok(mut h) = health_bg.lock() {
+                                    h.stream_alive = true;
+                                    h.last_frame_unix_ms = Some(now_unix_ms());
+                                    if is_key {
+                                        h.keyframes_seen = h.keyframes_seen.saturating_add(1);
                                     }
+                                    h.motion_settled = motion_meter.is_settled();
+                                    h.motion_floor_bytes = motion.floor_bytes;
+                                    h.last_motion = Some(motion);
+                                    h.rctl_recoveries = rctl_watchdog.recoveries();
                                 }
-                                let _ = video_tx_bg.send(live_frame);
+                                if is_key || video_tx_bg.receiver_count() > 0 {
+                                    let framed = ensure_annex_b_parameter_sets(
+                                        &nals,
+                                        params.as_ref(),
+                                        is_key,
+                                    );
+                                    let live_frame = LiveHevcFrame {
+                                        seq: frame_seq,
+                                        rtp_timestamp,
+                                        is_keyframe: is_key,
+                                        width: params.as_ref().map(ParameterSets::width),
+                                        height: params.as_ref().map(ParameterSets::height),
+                                        annex_b: framed,
+                                    };
+                                    if is_key {
+                                        last_keyframe_at = recv_now;
+                                        if let Ok(mut slot) = latest_kf_bg.lock() {
+                                            *slot = Some(live_frame.clone());
+                                        }
+                                    }
+                                    let _ = video_tx_bg.send(live_frame);
+                                }
                             }
                         }
                         Ok(Err(_)) => {
@@ -1724,8 +1756,14 @@ impl HidAuthGate {
 
     /// Request an immediate on-demand IDR keyframe via RTCP PLI+FIR on the active video stream.
     pub fn request_keyframe(&self) {
-        self.keyframe_requested.store(true, Ordering::Release);
-        self.keyframe_notify.notify_one();
+        self.keyframe_ask().ask();
+    }
+
+    pub fn keyframe_ask(&self) -> KeyframeAsk {
+        KeyframeAsk {
+            requested: Arc::clone(&self.keyframe_requested),
+            notify: Arc::clone(&self.keyframe_notify),
+        }
     }
 
     pub fn subscribe_video(
@@ -2003,6 +2041,7 @@ async fn start_screen_media_stream_inner(
             message: "displayservice not advertised in RSD handshake".to_string(),
         })?
         .port;
+    let mut laps = Laps::start();
     let stream = adapter.connect(port).await?;
     let mut client = DisplayServiceClient::new(
         idevice::services::core_device::CoreDeviceServiceClient::new(
@@ -2011,6 +2050,7 @@ async fn start_screen_media_stream_inner(
         .await?,
     );
 
+    laps.done("display service");
     let audio_udp = adapter
         .bind_udp(0)
         .await
@@ -2048,6 +2088,7 @@ async fn start_screen_media_stream_inner(
         video_remote_ssrc: 0,
     };
     let video_udp = negotiate_media_stream(mode, &mut negotiator).await?;
+    laps.done("sound and picture on");
 
     let session_id_str = client_session_id.to_string();
     let initial_ssrcs: Vec<u32> = [negotiator.audio_remote_ssrc, negotiator.video_remote_ssrc]

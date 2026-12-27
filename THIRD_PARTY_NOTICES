@@ -79,3 +79,14 @@ Transitive Rust Cargo dependency (via `dirs` / `directories-sys`).
 
 License: Mozilla Public License 2.0 (MPL-2.0)
 Source: https://github.com/soc/option-ext
+
+-------------------------------------------------------------------------------
+5. jktcp (https://github.com/jkcoxson/jktcp)
+-------------------------------------------------------------------------------
+
+A changed copy of version 0.1.8 is in `third_party/jktcp` and is built in: the
+userspace TCP that `idevice` uses. What was changed is said in its Cargo.toml.
+
+License: MIT License (see `third_party/jktcp/LICENSE`)
+Copyright (c) Jackson Coxson
+Source: https://github.com/jkcoxson/jktcp

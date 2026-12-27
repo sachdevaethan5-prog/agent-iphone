@@ -1,3 +1,5 @@
+// Changed on 2026-12-24 by sachdevaethan5-prog, from agent-iphone 0.4.31: the `live` and `ws` modules.
+
 //! `agent-iphone-mcp`: Reusable MCP JSON-RPC 2.0 stdio and Streamable HTTP server crate
 //! with full (30-tool) and compact (5-tool) profiles, dynamic workflow loading,
 //! Codex `ui://` MCP App sidebar resource, OAuth 2.1 + RFC 7591 DCR, bounded sessions,
@@ -7,11 +9,13 @@
 
 pub mod audio;
 pub mod http_server;
+pub mod live;
 pub mod oauth;
 pub mod schema_compat;
 pub mod schemas;
 pub mod server;
 pub mod workflows;
+pub mod ws;
 
 pub use audio::{
     AudioError, AudioTranscriber, AudioTranscriberConfig, AudioTranscriptResult,

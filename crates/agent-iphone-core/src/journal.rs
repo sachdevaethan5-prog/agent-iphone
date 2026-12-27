@@ -1,3 +1,6 @@
+// Changed on 2026-12-24 by sachdevaethan5-prog, from agent-iphone 0.4.31: a page that wasn't
+// scrolled counts as not sent.
+
 //! 3-state action effect tracking (`Done` / `NotSent` / `Unknown`), bounded
 //! execution journal, and session taint tracker.
 //!
@@ -431,6 +434,7 @@ pub fn classify_error_effect(err: &CoreError, dispatched_to_backend: bool) -> Ac
         | "ALERT_BUTTON_NO_FRAME"
         | "AX_KEY_UNAVAILABLE"
         | "AX_ACTION_REJECTED"
+        | "PAGE_SCROLL_UNAVAILABLE"
         | "NO_FOCUSED_FIELD"
         | "FILE_NOT_FOUND"
         // Lock refusals and deterministic pre-action refusals must never taint the
@@ -551,6 +555,7 @@ mod tests {
             "PATH_NOT_ALLOWED",
             "INVALID_PARAMS",
             "CONTROL_DISABLED",
+            "PAGE_SCROLL_UNAVAILABLE",
         ] {
             let err = CoreError::coded(code, "refused before dispatch");
             assert_eq!(

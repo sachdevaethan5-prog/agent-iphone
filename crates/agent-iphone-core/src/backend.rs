@@ -1,3 +1,9 @@
+// Changed on 2026-12-24 by sachdevaethan5-prog, from agent-iphone 0.4.31: a line that says how long
+// each call to the phone took, `open_live` and `open_hands` for the owner's own window,
+// `probe_ax_before_touch`, `scroll_page` and `status_bar`. The made-up phone does the first two with a video file and
+// by writing down what it was told, and sends the event that asking for the status makes, like the real
+// one.
+
 //! Platform-neutral `PhoneBackend` trait, iOS CoreDevice implementation, and Mock backend.
 //!
 //! All iOS wire details live in `agent_iphone_protocol`; this trait and its types are
@@ -11,13 +17,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use agent_iphone_protocol::hands::{Finger, Hands, HandsDoor};
+use agent_iphone_protocol::status_bar::Told;
 use agent_iphone_protocol::{
     AppInfoEntry, AxAction, AxAppInfo, AxElement, AxRect, AxScreen, CdpEvalResult,
     ClipboardContent, ConnectionConfig, CrashFilter, CrashReportContent, CrashReportEntry,
-    DEFAULT_CRYPTEX_INSTALL_TIMEOUT, DEFAULT_TAP_HOLD_SECS, DarwinPushEvent, DeviceClass,
-    DiscoveredDevice, DiscoveredWifiService, FileDomain, FileTransport, HardwareButton, IconEntry,
-    LiveActivityInfo, LiveAudioPacket, LiveHevcFrame, ObjKey, Orientation, PhysicalDeviceInfo,
-    PreflightReport, PreflightSnapshot, ProtocolSession, RSD_FEAT_LAUNCH_APP, RSD_FEAT_PASTEBOARD,
+    DEFAULT_CRYPTEX_INSTALL_TIMEOUT, DEFAULT_TAP_HOLD_SECS, DarwinNotificationName,
+    DarwinPushEvent, DeviceClass, DiscoveredDevice, DiscoveredWifiService, DisplayAodState,
+    FileDomain, FileTransport, HardwareButton, IconEntry, LiveActivityInfo, LiveAudioPacket,
+    LiveHevcFrame, LiveTap, ObjKey, Orientation, PhysicalDeviceInfo, PreflightReport,
+    PreflightSnapshot, ProtocolResult, ProtocolSession, RSD_FEAT_LAUNCH_APP, RSD_FEAT_PASTEBOARD,
     RSD_FEAT_START_MEDIA_STREAM, RSD_FEAT_UNIVERSAL_HID, RSD_SVC_APP_SERVICE, RSD_SVC_DISPLAY,
     RSD_SVC_PASTEBOARD, RSD_SVC_REMOTE_AX, RSD_SVC_UNIVERSAL_HID, RecordingStatus, RsdServiceEntry,
     StreamHealth, SyslogEntry, SyslogFilter, SyslogStatus, TransportKind, WdaClientConfig,
@@ -247,6 +256,16 @@ pub trait PhoneBackend: Send + Sync {
         }
     }
 
+    /// The same for the check right before a touch, where a picture that was taken since the last
+    /// reading makes that no older.
+    async fn probe_ax_before_touch(
+        &self,
+        max_age: Duration,
+        timeout: Duration,
+    ) -> CoreResult<(u64, AxScreen)> {
+        self.probe_ax_fast(Some(max_age), timeout).await
+    }
+
     /// File transfer.
     async fn push_file(
         &self,
@@ -345,6 +364,36 @@ pub trait PhoneBackend: Send + Sync {
     > {
         Ok(None)
     }
+
+    /// The picture as it happens, for the owner's own window. `None` where there's no such stream.
+    async fn open_live(&self) -> CoreResult<Option<LiveTap>> {
+        Ok(None)
+    }
+
+    /// The owner's own finger and keys. `None` where they can't be had.
+    async fn open_hands(&self) -> CoreResult<Option<Box<dyn Hands>>> {
+        Ok(None)
+    }
+
+    /// Someone else did something on the phone, so what was read from its screen is old.
+    async fn forget_screen(&self) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// What the phone's status bar shows, as far as it's known now. How strong everything is gets read
+    /// again, and `told` has whatever changes, until [`Self::end_status_bar`].
+    async fn status_bar(&self, _told: &Told) -> CoreResult<Value> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "status_bar is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
+    /// Stop listening for it, and don't connect for that.
+    async fn end_status_bar(&self) {}
 
     /// Subscribe to live CoreDevice system audio RTP packets (`audio_udp`) when supported.
     async fn subscribe_audio_stream(
@@ -640,6 +689,17 @@ pub trait PhoneBackend: Send + Sync {
         ))
     }
 
+    /// Scroll the list on the screen by a page without a touch, and read what that brought.
+    async fn scroll_page(&self, _up: bool) -> CoreResult<agent_iphone_protocol::PageScroll> {
+        Err(CoreError::coded(
+            "UNSUPPORTED",
+            format!(
+                "scroll_page is not supported on backend {:?}.",
+                self.platform()
+            ),
+        ))
+    }
+
     /// Perform a native accessibility action directly on a resolved AX element (`activate`,
     /// `increment`, `decrement`, `scroll_to_visible`, `show_menu`, `magic_tap`).
     async fn ax_perform_action(
@@ -752,7 +812,9 @@ macro_rules! guarded_session_call {
         async {
             let connect_timeout: Duration = $connect_timeout;
             let call_timeout: Duration = $call_timeout;
+            let started = std::time::Instant::now();
             let guard = $session.lock().await;
+            let waited = started.elapsed();
             let mut slot = SessionSlotGuard::new(guard);
             if slot.guard.is_none() {
                 let sess = tokio::time::timeout(connect_timeout, Box::pin($connect))
@@ -771,6 +833,13 @@ macro_rules! guarded_session_call {
                 let $s = slot.guard.as_mut().unwrap();
                 tokio::time::timeout(call_timeout, Box::pin($body)).await
             };
+            tracing::debug!(
+                target: agent_iphone_protocol::TIMING,
+                "call {} {} ms, {} of them waiting for another",
+                $op,
+                started.elapsed().as_millis(),
+                waited.as_millis()
+            );
             match res {
                 Ok(Ok(val)) => {
                     slot.disarm();
@@ -804,6 +873,8 @@ pub struct IosCoreDeviceBackend {
     session: Mutex<Option<ProtocolSession>>,
     tunnel_generation: AtomicU64,
     last_device_info: std::sync::RwLock<Option<PhysicalDeviceInfo>>,
+    /// From the stream that was opened last.
+    hands: std::sync::Mutex<Option<HandsDoor>>,
 }
 
 impl IosCoreDeviceBackend {
@@ -813,6 +884,7 @@ impl IosCoreDeviceBackend {
             session: Mutex::new(None),
             tunnel_generation: AtomicU64::new(0),
             last_device_info: std::sync::RwLock::new(None),
+            hands: std::sync::Mutex::new(None),
         }
     }
 
@@ -1521,6 +1593,16 @@ impl PhoneBackend for IosCoreDeviceBackend {
             .read_ax_screen_probe(max_age, timeout))
     }
 
+    async fn probe_ax_before_touch(
+        &self,
+        max_age: Duration,
+        timeout: Duration,
+    ) -> CoreResult<(u64, AxScreen)> {
+        let safety_timeout = timeout + Duration::from_secs(2);
+        ios_call_timeout!(self, "probe_ax_before_touch", safety_timeout, |s| s
+            .read_ax_screen_before_touch(max_age, timeout))
+    }
+
     async fn push_file(
         &self,
         local_path: &Path,
@@ -1786,6 +1868,39 @@ impl PhoneBackend for IosCoreDeviceBackend {
         }
     }
 
+    async fn open_live(&self) -> CoreResult<Option<LiveTap>> {
+        let mut tap = ios_call!(self, "open_live", |s| s.open_live())?;
+        if let Ok(mut hands) = self.hands.lock() {
+            *hands = tap.hands.take();
+        }
+        Ok(Some(tap))
+    }
+
+    async fn open_hands(&self) -> CoreResult<Option<Box<dyn Hands>>> {
+        // Not through the queue in front of the session, where a finger would wait for a tool that reads.
+        let door = self.hands.lock().ok().and_then(|hands| hands.clone());
+        let door = door.ok_or_else(|| {
+            agent_iphone_protocol::ProtocolError::Connection("the picture isn't on".into())
+        })?;
+        Ok(Some(door.open().await?))
+    }
+
+    async fn forget_screen(&self) -> CoreResult<()> {
+        ios_call!(self, "forget_screen", |s| s.forget_screen())
+    }
+
+    async fn status_bar(&self, told: &Told) -> CoreResult<Value> {
+        ios_call!(self, "status_bar", |s| async {
+            ProtocolResult::Ok(s.status_bar(told))
+        })
+    }
+
+    async fn end_status_bar(&self) {
+        if let Some(s) = self.session.lock().await.as_mut() {
+            s.end_status_bar().await;
+        }
+    }
+
     async fn subscribe_audio_stream(
         &self,
     ) -> CoreResult<Option<tokio::sync::broadcast::Receiver<LiveAudioPacket>>> {
@@ -1986,6 +2101,24 @@ impl PhoneBackend for IosCoreDeviceBackend {
         }))
     }
 
+    async fn scroll_page(&self, up: bool) -> CoreResult<agent_iphone_protocol::PageScroll> {
+        const LONGEST: Duration = Duration::from_secs(8);
+        ios_call_timeout!(self, "scroll_page", LONGEST + Duration::from_secs(2), |s| s
+            .scroll_page(up, LONGEST))
+        .map_err(|err| match err {
+            // A page more or less does no harm, so this never holds up what comes after it.
+            CoreError::Protocol(
+                agent_iphone_protocol::ProtocolError::AxUnavailable(why)
+                | agent_iphone_protocol::ProtocolError::AxTimeout(why),
+            ) => CoreError::with_hint(
+                "PAGE_SCROLL_UNAVAILABLE",
+                why,
+                "Read the screen to see where it is, and use `swipe` instead.",
+            ),
+            err => err,
+        })
+    }
+
     async fn ax_perform_action(
         &self,
         key: Option<ObjKey>,
@@ -2038,6 +2171,46 @@ fn safe_extra_duration(secs: f64, max_secs: f64) -> Duration {
         Duration::from_secs_f64(secs.clamp(0.0, max_secs))
     } else {
         Duration::ZERO
+    }
+}
+
+/// A made-up phone's live picture: an HEVC file (Annex B), played over and over at 60 a second.
+pub const MOCK_VIDEO_ENV: &str = "AGENT_IPHONE_MOCK_VIDEO";
+
+/// The made-up phone's side of the owner's finger and keys: it writes them down as `owner`.
+struct MockHands(Arc<Mutex<Vec<RecordedAction>>>);
+
+impl MockHands {
+    async fn record(&self, detail: Value) -> ProtocolResult<()> {
+        let kind = "owner".to_string();
+        self.0.lock().await.push(RecordedAction { kind, detail });
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Hands for MockHands {
+    async fn touch(&mut self, what: Finger, at: &[(f64, f64)]) -> ProtocolResult<()> {
+        let what = format!("{what:?}").to_lowercase();
+        self.record(serde_json::json!([what, at])).await
+    }
+    async fn key(&mut self, modifiers: &[u16], usage: u16) -> ProtocolResult<()> {
+        self.record(serde_json::json!(["key", modifiers, usage]))
+            .await
+    }
+    async fn button(&mut self, which: HardwareButton) -> ProtocolResult<()> {
+        self.record(serde_json::json!(["button", format!("{which:?}")]))
+            .await
+    }
+    async fn paste(&mut self, text: &str, give_back: bool) -> ProtocolResult<()> {
+        self.record(serde_json::json!(["paste", text, give_back]))
+            .await
+    }
+    async fn keyboard_away(&mut self) -> ProtocolResult<()> {
+        self.record(serde_json::json!(["keyboard away"])).await
+    }
+    async fn awake(&mut self) -> ProtocolResult<()> {
+        Ok(())
     }
 }
 
@@ -2282,6 +2455,13 @@ impl PhoneBackend for MockPhoneBackend {
 
     async fn status(&self) -> CoreResult<PhysicalDeviceInfo> {
         self.status_count.fetch_add(1, Ordering::Relaxed);
+        // Like the real one: asking is what tells everybody how the screen is.
+        self.emit_mock_push(DarwinPushEvent {
+            notification: DarwinNotificationName::Custom("aod.state".into()),
+            state_value: None,
+            aod_state: Some(DisplayAodState::Active),
+            seq: 0,
+        });
         let locked = *self.locked.lock().await;
         Ok(PhysicalDeviceInfo {
             connected: true,
@@ -2640,6 +2820,17 @@ impl PhoneBackend for MockPhoneBackend {
         Ok((1, self.ax_screen.lock().await.clone()))
     }
 
+    async fn scroll_page(&self, up: bool) -> CoreResult<agent_iphone_protocol::PageScroll> {
+        self.record("scroll_page", serde_json::json!({ "up": up }))
+            .await;
+        Ok(agent_iphone_protocol::PageScroll {
+            seq: 1,
+            screen: self.ax_screen.lock().await.clone(),
+            moved: Some(600.0),
+            at_end: false,
+        })
+    }
+
     async fn push_file(
         &self,
         local_path: &Path,
@@ -2763,6 +2954,38 @@ impl PhoneBackend for MockPhoneBackend {
         } else {
             Ok(None)
         }
+    }
+
+    async fn open_live(&self) -> CoreResult<Option<LiveTap>> {
+        if let Some(file) = std::env::var_os(MOCK_VIDEO_ENV)
+            && !self.mock_hevc_enabled.swap(true, Ordering::AcqRel)
+        {
+            let video = agent_iphone_protocol::live::made_up_video(&std::fs::read(file)?);
+            tokio::spawn(agent_iphone_protocol::live::play(
+                video,
+                self.mock_hevc_tx.clone(),
+            ));
+        }
+        let Some((latest, frames)) = self.subscribe_hevc_stream().await? else {
+            return Ok(None);
+        };
+        Ok(Some(LiveTap {
+            latest,
+            frames,
+            keyframe: Default::default(),
+            screen: None,
+            hands: None,
+        }))
+    }
+
+    async fn open_hands(&self) -> CoreResult<Option<Box<dyn Hands>>> {
+        Ok(Some(Box::new(MockHands(self.actions.clone()))))
+    }
+
+    async fn status_bar(&self, told: &Told) -> CoreResult<Value> {
+        let said = agent_iphone_protocol::status_bar::made_up();
+        let _ = told.send(said.clone());
+        Ok(said)
     }
 
     async fn subscribe_audio_stream(
@@ -4131,6 +4354,17 @@ impl PhoneBackend for WdaHttpBackend {
 mod session_guard_tests {
     use super::*;
     use agent_iphone_protocol::{ProtocolError, ProtocolResult};
+
+    #[tokio::test]
+    async fn a_finger_never_waits_for_a_call_that_reads() {
+        let phone = IosCoreDeviceBackend::new(ConnectionConfig::default());
+        let _reading = phone.session.lock().await;
+        let opened = tokio::time::timeout(Duration::from_secs(1), phone.open_hands()).await;
+        assert!(
+            opened.expect("it waited").is_err(),
+            "there's no picture yet"
+        );
+    }
 
     struct FakeSession {
         id: u64,

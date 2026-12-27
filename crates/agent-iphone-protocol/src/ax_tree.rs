@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 HyunSeob (adapted from HyunSeob/iphone-cli; remains under the MIT License)
+//
+// Changed on 2026-12-24 by sachdevaethan5-prog, from agent-iphone 0.4.31: three helpers are visible to
+// `quick_read.rs`, a question can say which kind of client asks and have a parameter, and the phone
+// can be asked which app is in front and to scroll a list by a page.
 
 //! Accessibility tree dumps from `remoteAXService` and screen element builder.
 //!
@@ -346,6 +350,10 @@ pub struct AxAnswer {
     pub key: Option<ObjKey>,
     pub attribute: i64,
     pub value: KaValue,
+    /// Zero when it went well.
+    pub error: i64,
+    /// The kind of request it answers, if it says.
+    pub request: i64,
 }
 
 /// Decoded payload from `processDataFromRemoteDevice:`.
@@ -395,6 +403,11 @@ pub fn parse_payload(data: &[u8]) -> ProtocolResult<AxPayload> {
                 .and_then(ObjKey::from_ka),
             attribute: root.get("attribute").and_then(KaValue::as_i64).unwrap_or(0),
             value: result.clone(),
+            error: root.get("error").and_then(KaValue::as_i64).unwrap_or(0),
+            request: root
+                .get("associatedRequestType")
+                .and_then(KaValue::as_i64)
+                .unwrap_or(0),
         }));
     }
     Ok(AxPayload::Dump(Dump::from_response(result)?))
@@ -757,7 +770,7 @@ fn value_text(v: Option<&KaValue>) -> Option<String> {
     }
 }
 
-fn trimmed_text(v: Option<&KaValue>) -> Option<String> {
+pub(crate) fn trimmed_text(v: Option<&KaValue>) -> Option<String> {
     let s = value_text(v)?;
     let t = s.trim();
     if t.is_empty() {
@@ -767,7 +780,7 @@ fn trimmed_text(v: Option<&KaValue>) -> Option<String> {
     }
 }
 
-fn frame_of(raw: &RawElement) -> Option<AxRect> {
+pub(crate) fn frame_of(raw: &RawElement) -> Option<AxRect> {
     let rect_str = raw
         .attrs
         .get(&ATTR_FRAME)
@@ -776,7 +789,7 @@ fn frame_of(raw: &RawElement) -> Option<AxRect> {
     AxRect::parse(rect_str)
 }
 
-fn children_of(raw: &RawElement, include_offscreen: bool) -> Vec<ObjKey> {
+pub(crate) fn children_of(raw: &RawElement, include_offscreen: bool) -> Vec<ObjKey> {
     let pick = |attr: i64| -> Vec<ObjKey> {
         raw.attrs
             .get(&attr)
@@ -1100,6 +1113,40 @@ pub fn attribute_request(key: ObjKey, attribute: i64) -> ProtocolResult<Vec<u8>>
     ])
 }
 
+/// Ask which app is in front. The phone starts every whole dump with this question. `app` is only
+/// there because a request has to be about something.
+pub(crate) fn front_request(app: ObjKey) -> ProtocolResult<Vec<u8>> {
+    build_translator_request(app, REQUEST_APPLICATION, 0, 0, 0, None)
+}
+
+/// What an app answers an automation client like XCTest: its whole tree, views and all. Zero, which
+/// every other request here has, gets what VoiceOver would read.
+pub const CLIENT_AUTOMATION: i64 = 2;
+
+/// [`attribute_request`] from a kind of client, with a parameter.
+pub fn attribute_request_as(
+    key: ObjKey,
+    attribute: i64,
+    client: i64,
+    parameter: Option<plist::Value>,
+) -> ProtocolResult<Vec<u8>> {
+    let parameters = parameter.map(|p| {
+        let named = [("parameter".to_string(), p)];
+        plist::Value::Dictionary(named.into_iter().collect())
+    });
+    build_translator_request(key, 2, attribute, 0, client, parameters)
+}
+
+/// Scroll what `list` holds by a page, like three fingers do for VoiceOver. These two actions go by
+/// their numbers in Apple's AccessibilityPlatformTranslation, which [`AxAction`] doesn't have.
+pub(crate) fn page_request(list: ObjKey, up: bool) -> ProtocolResult<Vec<u8>> {
+    let action = if up { UP_A_PAGE } else { DOWN_A_PAGE };
+    build_translator_request(list, REQUEST_ACTION, 0, action, CLIENT_AUTOMATION, None)
+}
+
+pub(crate) const DOWN_A_PAGE: i64 = 6;
+pub(crate) const UP_A_PAGE: i64 = 12;
+
 /// Build an `AXPTranslatorRequest` binary payload with `requestType = 7` (`Action`)
 /// to invoke a native accessibility action on one element (`processDataFromHost:`).
 pub fn action_request(
@@ -1112,6 +1159,7 @@ pub fn action_request(
         REQUEST_ACTION,
         0,
         action.action_type_code(),
+        0,
         parameters,
     )
 }
@@ -1130,15 +1178,17 @@ pub fn set_attribute_request(
         REQUEST_SET_ATTRIBUTE,
         attribute,
         0,
+        0,
         Some(plist::Value::Dictionary(params)),
     )
 }
 
-fn build_translator_request(
+pub(crate) fn build_translator_request(
     key: ObjKey,
     request_type: i64,
     attribute_type: i64,
     action_type: i64,
+    client_type: i64,
     parameters: Option<plist::Value>,
 ) -> ProtocolResult<Vec<u8>> {
     let mut objects = vec![plist::Value::String("$null".into())];
@@ -1158,7 +1208,10 @@ fn build_translator_request(
         "actionType".into(),
         plist::Value::Integer(action_type.into()),
     );
-    request.insert("clientType".into(), plist::Value::Integer(0.into()));
+    request.insert(
+        "clientType".into(),
+        plist::Value::Integer(client_type.into()),
+    );
     request.insert("translation".into(), plist::Value::Uid(plist::Uid::new(2)));
     request.insert("parameters".into(), plist::Value::Uid(plist::Uid::new(0)));
     request.insert("$class".into(), plist::Value::Uid(plist::Uid::new(5)));

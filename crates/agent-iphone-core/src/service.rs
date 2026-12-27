@@ -1,3 +1,7 @@
+// Changed on 2026-12-24 by sachdevaethan5-prog, from agent-iphone 0.4.31: what the live channel in
+// `agent-iphone-mcp` needs, from `open_live` to `live_status`. The check before a touch uses
+// `probe_ax_before_touch`, a picture comes from the stream if that's open anyway, `scroll_page`, and `status_bar`.
+
 //! High-level embeddable SoT `PhoneClient` service layer.
 //!
 //! Platform-neutral orchestration over `Arc<dyn PhoneBackend>` that powers:
@@ -11,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agent_iphone_protocol::status_bar::Told;
 use agent_iphone_protocol::{
     ActiveAlertInfo, AlertButtonKind, AppInfoEntry, AxAction, AxElement, AxScreen,
     ClipboardContent, ConnectionConfig, DEFAULT_INPUT_READBACK_TIMEOUT, DEFAULT_TAP_HOLD_SECS,
@@ -562,6 +567,10 @@ struct ClientState {
     last_observation: Option<ObservationRecord>,
     last_observation_at: Option<Instant>,
     last_geometry: Option<ScreenGeometry>,
+    /// When a reading last said that the phone is held upright, unless one since said it's turned.
+    upright_at: Option<Instant>,
+    /// Until when the open stream isn't asked for a picture, because the last time none came.
+    stream_rest_until: Option<Instant>,
     last_device_info: Option<agent_iphone_protocol::PhysicalDeviceInfo>,
     last_udid: Option<String>,
     last_foreground_bundle: Option<String>,
@@ -589,6 +598,11 @@ struct ClientState {
     active_mitm_proxy: Option<MitmProxyHandle>,
     dual_capture_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
+
+/// How long a reading vouches for the phone being held upright.
+const UPRIGHT_FOR: Duration = Duration::from_secs(5);
+/// Waiting for a picture that doesn't come takes half a second, so not every time.
+const STREAM_REST: Duration = Duration::from_secs(60);
 
 /// Options for `PhoneClient::batch_with_options`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3319,7 +3333,7 @@ impl PhoneClient {
     ) -> (Option<String>, Vec<AxElement>, bool) {
         if let Ok((_, screen)) = self
             .backend
-            .probe_ax_fast(Some(Duration::from_secs(3)), ax_timeout)
+            .probe_ax_before_touch(Duration::from_secs(3), ax_timeout)
             .await
         {
             let mut fg_bundle = screen.apps.iter().find_map(|a| {
@@ -4509,7 +4523,7 @@ impl PhoneClient {
         let read_res = self
             .read_ax_normalized(max_age, full, include_offscreen, raw)
             .await;
-        let (seq, mut screen) = match read_res {
+        let (seq, screen) = match read_res {
             Ok(pair) => pair,
             Err(err) if is_ax_unavailable_error(&err) && allow_vision_fallback => {
                 let elements_mode = if fallback.is_some_and(|s| s.eq_ignore_ascii_case("ocr")) {
@@ -4546,31 +4560,7 @@ impl PhoneClient {
                 });
             }
         };
-        let active_alert = detect_active_alert(&screen);
-        if app_only {
-            if let Some(front_pid) = screen.apps.first().map(|a| a.pid) {
-                screen
-                    .elements
-                    .retain(|e| e.app_pid.unwrap_or(e.pid) == front_pid);
-                screen.element_count = screen.elements.len();
-            }
-        }
-        scrub_otp_in_ax_elements(&mut screen.elements);
-        let mut out = serde_json::json!({
-            "ok": true,
-            "source": "ax",
-            "seq": seq,
-            "width": screen.width,
-            "height": screen.height,
-            "apps": screen.apps,
-            "elements": screen.elements,
-            "element_count": screen.element_count,
-        });
-        if let Some(alert) = active_alert
-            && let Some(obj) = out.as_object_mut()
-        {
-            obj.insert("active_alert".into(), serde_json::to_value(alert)?);
-        }
+        let out = screen_answer(seq, screen, app_only)?;
         if self.trajectory.is_enabled() {
             let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
             let halted = self.trajectory_halted_reason();
@@ -4725,6 +4715,39 @@ impl PhoneClient {
         self.backend.screenshot(false).await
     }
 
+    /// A picture from the stream, if it's open anyway. It never opens one: while there's video the
+    /// phone shows that its screen is shared. `None` whenever a picture of its own is safer.
+    async fn picture_from_open_stream(&self) -> Option<Vec<u8>> {
+        let health = self.backend.live_stream_health().await.ok().flatten()?;
+        if !health.stream_alive || health.keyframes_seen == 0 {
+            return None;
+        }
+        // The stream doesn't say how the phone is held, the last reading does. And places on a
+        // picture only mean something at the size the last one had.
+        let (width, height) = {
+            let st = self.state.lock().await;
+            let upright = st.upright_at.is_some_and(|at| at.elapsed() < UPRIGHT_FOR);
+            let rests = st.stream_rest_until.is_some_and(|t| Instant::now() < t);
+            let last = st.last_geometry.as_ref();
+            let last = last.filter(|g| upright && !rests && g.orientation == "portrait")?;
+            (last.width, last.height)
+        };
+        let started = Instant::now();
+        let picture = self
+            .capture_live_stream_screenshot(true, Some((width, height)))
+            .await;
+        let how = match picture {
+            Some(_) => "picture from the stream",
+            None => {
+                self.state.lock().await.stream_rest_until = Some(Instant::now() + STREAM_REST);
+                "no picture from the stream after"
+            }
+        };
+        let ms = started.elapsed().as_millis();
+        debug!(target: agent_iphone_protocol::TIMING, "part {how} {ms} ms");
+        picture
+    }
+
     /// Capture the latest upright screenshot directly from an active live HEVC display/recording
     /// stream (`subscribe_hevc_stream()`) via host `ffmpeg`, avoiding multi-megabyte Wi-Fi PNG
     /// transfers (~100–250 ms vs 2.5–5.0 s on bright iPad screens).
@@ -4733,9 +4756,23 @@ impl PhoneClient {
     /// request so this captures a brand-new post-action IDR frame rather than a stale cached
     /// keyframe (falling back to the cached IDR only if the screen is completely static).
     /// Returns `None` if no live HEVC stream is active or `ffmpeg` is unavailable so callers
-    /// cleanly fall back to ScreenCapture.
-    async fn capture_live_stream_screenshot(&self, prefer_jpeg: bool) -> Option<Vec<u8>> {
+    /// cleanly fall back to ScreenCapture. With the size of the `screen` it makes a picture of just
+    /// that size, and also returns `None` instead of that cached one, or if the stream's isn't close.
+    async fn capture_live_stream_screenshot(
+        &self,
+        prefer_jpeg: bool,
+        screen: Option<(u32, u32)>,
+    ) -> Option<Vec<u8>> {
         let (cached_kf, mut rx) = self.subscribe_hevc_stream().await.ok().flatten()?;
+        let size = |f: &agent_iphone_protocol::LiveHevcFrame| {
+            Some((u32::from(f.width?), u32::from(f.height?)))
+        };
+        // Before waiting for anything.
+        let streamed = cached_kf.as_ref().and_then(size);
+        let cut = match screen {
+            Some(screen) => Some(stream_to_screen(streamed?, screen)?),
+            None => None,
+        };
         let cached_seq = cached_kf.as_ref().map(|kf| kf.seq).unwrap_or(0);
         let mut annex_b = Vec::with_capacity(64 * 1024);
         let mut last_seq = 0u64;
@@ -4752,6 +4789,9 @@ impl PhoneClient {
             let rem = deadline.saturating_duration_since(Instant::now());
             match tokio::time::timeout(rem.min(Duration::from_millis(50)), rx.recv()).await {
                 Ok(Ok(f)) if f.is_keyframe && f.seq > cached_seq => {
+                    if cut.is_some() && size(&f) != streamed {
+                        return None;
+                    }
                     last_seq = f.seq;
                     annex_b.extend_from_slice(&f.annex_b);
                     break;
@@ -4764,7 +4804,7 @@ impl PhoneClient {
         }
 
         if annex_b.is_empty() {
-            let kf = cached_kf?;
+            let kf = cached_kf.filter(|_| screen.is_none())?;
             annex_b.extend_from_slice(&kf.annex_b);
         } else {
             // Drain any immediately-queued contiguous delta frames (or a newer IDR) following our
@@ -4773,6 +4813,9 @@ impl PhoneClient {
             while extra_frames < 60 {
                 match rx.try_recv() {
                     Ok(f) => {
+                        if cut.is_some() && size(&f) != streamed {
+                            break;
+                        }
                         if f.is_keyframe {
                             annex_b.clear();
                             last_seq = f.seq;
@@ -4818,8 +4861,9 @@ impl PhoneClient {
             "-i",
             "pipe:0",
         ]);
-        if let Some(filter) = vf {
-            cmd.args(["-vf", filter]);
+        let filters: Vec<&str> = cut.as_deref().into_iter().chain(vf).collect();
+        if !filters.is_empty() {
+            cmd.args(["-vf", &filters.join(",")]);
         }
         if prefer_jpeg {
             cmd.args(["-q:v", "3"]);
@@ -4835,7 +4879,9 @@ impl PhoneClient {
             let _ = stdin.write_all(&annex_b).await;
             let _ = stdin.shutdown().await;
         }
-        let status = tokio::time::timeout(Duration::from_secs(4), child.wait())
+        // On a busy PC a test's program can take longer than a picture is worth waiting for.
+        let longest = Duration::from_secs(if cfg!(test) { 20 } else { 4 });
+        let status = tokio::time::timeout(longest, child.wait())
             .await
             .ok()?
             .ok()?;
@@ -4870,6 +4916,54 @@ impl PhoneClient {
             self.touch_hid_stream_activity().await;
         }
         Ok(res)
+    }
+
+    /// The picture as it happens, for the owner's own window. It goes to sleep like any stream
+    /// nobody uses, unless [`Self::live_goes_on`] says somebody does.
+    pub async fn open_live(&self) -> CoreResult<Option<agent_iphone_protocol::LiveTap>> {
+        self.touch_hid_stream_activity().await;
+        self.backend.open_live().await
+    }
+
+    pub async fn live_goes_on(&self) {
+        self.touch_hid_stream_activity().await;
+    }
+
+    /// Let go of the phone's screen at once.
+    pub async fn close_live(&self) {
+        self.sleep_hid_and_display_and_mark().await;
+    }
+
+    /// The owner's own finger and keys. They aren't an AI's, so nothing here asks for an approval, and
+    /// nothing an AI tool can call gets to them. `None` without `--allow-control`.
+    pub async fn open_hands(
+        &self,
+    ) -> CoreResult<Option<Box<dyn agent_iphone_protocol::hands::Hands>>> {
+        match self.policy.allow_control && !self.policy.dry_run {
+            true => self.backend.open_hands().await,
+            false => Ok(None),
+        }
+    }
+
+    /// The owner did something themselves, so what tools know about the screen is old.
+    pub async fn owner_was_here(&self) {
+        self.invalidate_cached_observation().await;
+        let _ = self.backend.forget_screen().await;
+    }
+
+    /// What the phone's status bar shows, as far as it's known now, and from then on in `told`. It only
+    /// reads: the phone isn't kept awake for it, and nothing of its screen is asked for.
+    pub async fn status_bar(&self, told: &Told) -> CoreResult<Value> {
+        self.backend.status_bar(told).await
+    }
+
+    pub async fn end_status_bar(&self) {
+        self.backend.end_status_bar().await;
+    }
+
+    /// Whether the phone is locked and how it's held, and whether it can be used at all.
+    pub async fn live_status(&self) -> CoreResult<agent_iphone_protocol::PhysicalDeviceInfo> {
+        self.backend.status().await
     }
 
     /// Capture live CoreDevice `DisplayService` system audio (`audio_udp`) for `duration_secs`
@@ -5280,12 +5374,18 @@ impl PhoneClient {
                 cur_bytes
             }
         } else if wants_stream {
-            if let Some(bytes) = self.capture_live_stream_screenshot(prefer_jpeg).await {
+            if let Some(bytes) = self.capture_live_stream_screenshot(prefer_jpeg, None).await {
                 used_live_stream = true;
                 bytes
             } else {
                 self.capture_fast_screenshot(prefer_jpeg).await?
             }
+        } else if let Some(bytes) = match opts.method {
+            None if prefer_jpeg => self.picture_from_open_stream().await,
+            _ => None,
+        } {
+            used_live_stream = true;
+            bytes
         } else {
             self.capture_fast_screenshot(prefer_jpeg).await?
         };
@@ -6721,10 +6821,8 @@ impl PhoneClient {
         // Single unified preflight AX probe: pick 800ms when lock-screen verification needs a
         // fresh live probe (no recent `<5s` non-empty AX cache), otherwise 400ms, so `act()`
         // never stalls on a 400ms timeout followed immediately by a second 800ms timeout.
-        let needs_lock_ax_budget = !self.policy.dry_run
-            && !req.allow_while_locked
-            && (is_hid_touch_or_key_action(action) || matches!(action, "launch_app" | "open_url"))
-            && {
+        let needs_lock_ax_budget =
+            !self.policy.dry_run && !req.allow_while_locked && needs_unlocked(action) && {
                 let st = self.state.lock().await;
                 !(st.last_observation_at
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
@@ -6917,9 +7015,7 @@ impl PhoneClient {
             )?;
         }
 
-        if !self.policy.dry_run
-            && (is_hid_touch_or_key_action(action) || matches!(action, "launch_app" | "open_url"))
-        {
+        if !self.policy.dry_run && needs_unlocked(action) {
             if let Err(err) = self
                 .ensure_input_unlocked_with_preflight(
                     action,
@@ -8752,6 +8848,16 @@ impl PhoneClient {
                     if let Some(rem) = remaining_alert {
                         extra.insert("remaining_alert".into(), serde_json::to_value(rem)?);
                     }
+                }
+                "scroll_page" => {
+                    let page = self.backend.scroll_page(page_goes_up(req)?).await?;
+                    let mut screen = page.screen;
+                    self.normalize_ax_screen(&mut screen).await;
+                    if let Value::Object(read) = screen_answer(page.seq, screen, false)? {
+                        extra.extend(read);
+                    }
+                    extra.insert("moved".into(), serde_json::json!(page.moved));
+                    extra.insert("at_end".into(), Value::Bool(page.at_end));
                 }
                 "ax_action" => {
                     let ax_act = parse_ax_action_name(
@@ -11388,6 +11494,9 @@ impl PhoneClient {
                 }
             }
             "handle_alert" => {}
+            "scroll_page" => {
+                page_goes_up(req)?;
+            }
             "ax_action" => {
                 let _ = parse_ax_action_name(
                     req.ax_action
@@ -11470,7 +11579,9 @@ impl PhoneClient {
     }
 
     async fn normalize_ax_screen(&self, screen: &mut AxScreen) {
-        if screen.width <= screen.height {
+        let upright = screen.width <= screen.height;
+        self.state.lock().await.upright_at = (upright && screen.width >= 1.0).then(Instant::now);
+        if upright {
             return;
         }
         let orientation = self
@@ -15724,6 +15835,62 @@ fn boxes_overlap_or_contained(a: [f64; 4], b: [f64; 4], min_iou: f64) -> bool {
     iou >= min_iou || contained
 }
 
+/// What `phone_read` says about a screen.
+fn screen_answer(seq: u64, mut screen: AxScreen, app_only: bool) -> CoreResult<Value> {
+    let active_alert = detect_active_alert(&screen);
+    if app_only {
+        if let Some(front_pid) = screen.apps.first().map(|a| a.pid) {
+            screen
+                .elements
+                .retain(|e| e.app_pid.unwrap_or(e.pid) == front_pid);
+            screen.element_count = screen.elements.len();
+        }
+    }
+    scrub_otp_in_ax_elements(&mut screen.elements);
+    let mut out = serde_json::json!({
+        "ok": true,
+        "source": "ax",
+        "seq": seq,
+        "width": screen.width,
+        "height": screen.height,
+        "apps": screen.apps,
+        "elements": screen.elements,
+        "element_count": screen.element_count,
+    });
+    if let Some(alert) = active_alert
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("active_alert".into(), serde_json::to_value(alert)?);
+    }
+    Ok(out)
+}
+
+/// What ffmpeg does to a picture of the stream to make it one of the `screen`, or `None` if a stream
+/// of that size can't be showing it, or is turned another way.
+fn stream_to_screen(stream: (u32, u32), screen: (u32, u32)) -> Option<String> {
+    let part = agent_iphone_protocol::live::screen_in(stream, screen);
+    part.filter(|p| *p == screen)
+        .map(|(w, h)| format!("crop={w}:{h}:0:0:exact=1"))
+}
+
+/// Actions that do nothing good on a lock screen.
+fn needs_unlocked(action: &str) -> bool {
+    is_hid_touch_or_key_action(action)
+        || matches!(action, "launch_app" | "open_url" | "scroll_page")
+}
+
+/// Whether a page goes up, to what's above the screen.
+fn page_goes_up(req: &PhoneAction) -> CoreResult<bool> {
+    match req.direction.as_deref().map(str::trim) {
+        Some("up") => Ok(true),
+        Some("down") => Ok(false),
+        other => Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!("scroll_page requires `direction` ('up' or 'down'), got {other:?}."),
+        )),
+    }
+}
+
 fn is_hid_touch_or_key_action(action: &str) -> bool {
     matches!(
         action,
@@ -16728,6 +16895,57 @@ mod button_hold_tests {
             })
             .await
             .expect("allow_while_locked permits the tap");
+    }
+
+    #[tokio::test]
+    async fn a_page_needs_control_a_direction_and_an_unlocked_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MockPhoneBackend::default());
+        let client = |allowed: bool| {
+            PhoneClient::new(
+                Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+                ControlPolicy::new(allowed, false),
+            )
+            .with_runtime_dir(tmp.path().to_path_buf())
+            .with_skip_ambient_harness_check_for_test(true)
+        };
+        let page = |direction: Option<&str>| PhoneAction {
+            action: Some("scroll_page".into()),
+            direction: direction.map(ToString::to_string),
+            ..Default::default()
+        };
+        let scrolled = || async {
+            let actions = backend.actions.lock().await;
+            actions.iter().filter(|a| a.kind == "scroll_page").count()
+        };
+        let why = |answer: CoreResult<Value>| answer.unwrap_err().code().to_string();
+
+        let refused = client(false).act(&page(Some("up"))).await;
+        assert_eq!(why(refused), "CONTROL_DISABLED");
+        for direction in [None, Some("left")] {
+            let refused = client(true).act(&page(direction)).await;
+            assert_eq!(why(refused), "INVALID_PARAMS");
+        }
+        let unlocked = std::mem::replace(
+            &mut backend.ax_screen.lock().await.elements,
+            vec![lock_screen_element("손전등"), lock_screen_element("카메라")],
+        );
+        let refused = client(true).act(&page(Some("up"))).await;
+        assert_eq!(why(refused), "DEVICE_LOCKED");
+        assert_eq!(scrolled().await, 0);
+
+        // It answers with what a read right after it would say, and with how far it went.
+        backend.ax_screen.lock().await.elements = unlocked;
+        let client = client(true);
+        let answer = client.act(&page(Some("up"))).await.unwrap();
+        assert_eq!(scrolled().await, 1);
+        let read = client.read(false, false, false, false, None).await.unwrap();
+        for (field, value) in read.as_object().unwrap() {
+            assert_eq!(&answer[field], value, "{field}");
+        }
+        assert!(!read["elements"].as_array().unwrap().is_empty());
+        assert_eq!(answer["moved"], 600.0);
+        assert_eq!(answer["at_end"], false);
     }
 
     #[test]
@@ -19755,6 +19973,137 @@ mod wait_ready_tests {
             .unwrap();
         assert_eq!(diag["ok"], true);
         assert!(ok_dest.exists());
+    }
+
+    #[tokio::test]
+    async fn a_picture_comes_from_a_stream_only_if_it_is_open_new_upright_and_about_as_big() {
+        use agent_iphone_protocol::{LiveHevcFrame, StreamHealth};
+
+        // One red picture of 64 by 128, as a phone would send it.
+        const RED: &str = "0000000140010c01ffff0408000003009fa800000300001eba0240000000014201010408\
+            000003009fa800000300001ea020808165ba924caf0168080000030008000003000840000000014401c172b0\
+            22400000012801af78eb0201ffedd1fff693e97b61ad454611ee4aa6";
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipped: it takes ffmpeg to make a picture of the stream");
+            return;
+        }
+        let bytes = (0..RED.len()).step_by(2);
+        let annex_b: Vec<u8> = bytes
+            .map(|i| u8::from_str_radix(&RED[i..i + 2], 16).unwrap())
+            .collect();
+        let frame = |seq| LiveHevcFrame {
+            seq,
+            rtp_timestamp: 0,
+            is_keyframe: true,
+            width: Some(64),
+            height: Some(128),
+            annex_b: annex_b.clone(),
+        };
+        let real = |stream| stream_to_screen(stream, (1320, 2868));
+        assert_eq!(
+            real((1328, 2896)).as_deref(),
+            Some("crop=1320:2868:0:0:exact=1")
+        );
+        for other in [(1328, 2926), (1347, 2868), (1290, 2868), (2896, 1328)] {
+            assert_eq!(real(other), None);
+        }
+
+        for case in [
+            "good",
+            "has a strip",
+            "changes its size",
+            "closed",
+            "dead",
+            "old",
+            "turned",
+            "not read",
+            "other size",
+            "png",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let backend = Arc::new(MockPhoneBackend::default());
+            // A phone that would open a stream for whoever asks.
+            backend.mock_hevc_enabled.store(true, Ordering::Release);
+            let (mut old, mut newer) = (frame(1), frame(2));
+            // The new picture would do, so it's the size of the one before that stops it.
+            if case == "other size" {
+                old.height = Some(140);
+            }
+            if case == "changes its size" {
+                newer.height = Some(140);
+            }
+            *backend.mock_hevc_keyframe.lock().unwrap() = Some(old);
+            *backend.mock_stream_health.lock().await = (case != "closed").then(|| StreamHealth {
+                stream_alive: case != "dead",
+                keyframes_seen: 1,
+                ..Default::default()
+            });
+            let client = PhoneClient::new(
+                Arc::clone(&backend) as Arc<dyn PhoneBackend>,
+                ControlPolicy::new(true, false),
+            )
+            .with_runtime_dir(tmp.path().to_path_buf());
+            let mut screen = AxScreen {
+                width: if case == "turned" { 128.0 } else { 64.0 },
+                height: if case == "turned" { 64.0 } else { 128.0 },
+                apps: Vec::new(),
+                elements: Vec::new(),
+                element_count: 0,
+            };
+            if case != "not read" {
+                client.normalize_ax_screen(&mut screen).await;
+            }
+            let size = match case {
+                "has a strip" => (63, 126),
+                _ => (64, 128),
+            };
+            client.state.lock().await.last_geometry =
+                Some(ScreenGeometry::new(size.0, size.1, "portrait", 1.0).unwrap());
+
+            let sender = backend.mock_hevc_tx.clone();
+            let new = case != "old";
+            let sending = tokio::spawn(async move {
+                if !new {
+                    return;
+                }
+                loop {
+                    let _ = sender.send(newer.clone());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            let picture = client
+                .observe(&ObserveOptions {
+                    elements_mode: Some("none".into()),
+                    image_format: Some(if case == "png" { "png" } else { "jpeg" }.into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            sending.abort();
+            let from_stream = picture.method == "live_hevc_stream";
+            let good = ["good", "has a strip"].contains(&case);
+            assert_eq!(from_stream, good, "{case}");
+            if good {
+                let st = client.state.lock().await;
+                let now = st.last_geometry.as_ref().unwrap();
+                assert_eq!((now.width, now.height), size, "{case}");
+            }
+            let own = backend.screenshot_count.load(Ordering::Relaxed);
+            assert_eq!(own, usize::from(!good), "{case}");
+            // It isn't asked again right after one that didn't come, or wasn't as big.
+            let rests = client.state.lock().await.stream_rest_until.is_some();
+            let rest = ["old", "other size", "changes its size"].contains(&case);
+            assert_eq!(rests, rest, "{case}");
+            if rests {
+                let began = Instant::now();
+                assert!(client.picture_from_open_stream().await.is_none());
+                assert!(began.elapsed() < Duration::from_millis(100), "{case}");
+            }
+        }
     }
 
     #[tokio::test]

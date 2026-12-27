@@ -2,6 +2,14 @@
 
 # agent-iphone
 
+> **This is a changed version of [minpeter/agent-iphone](https://github.com/minpeter/agent-iphone), not the original.**
+> It is agent-iphone 0.4.31 with what [Pickup](https://github.com/sachdevaethan5-prog/pickup) needs from it, on the branch `pickup`:
+> a live picture with touch for one local window, reading a long conversation without scrolling, and the phone's
+> status bar (signal, Wi-Fi, battery, Focus). Each changed file says at its top what was changed and when.
+> The Windows download is under [Releases](https://github.com/sachdevaethan5-prog/agent-iphone/releases). It is built
+> without the optional `onnx` feature. If you want agent-iphone for anything else, use the original.
+> The license is the same as the original's: [AGPL-3.0](LICENSE). Problems with this version belong here, not there.
+
 **CLI, MCP server, and embeddable library for controlling a physical iOS 27+ iPhone or iPad on Linux, macOS, and Windows over USB or no-root Wi-Fi CoreDevice.**
 
 No Xcode. No Apple Developer account. No WebDriverAgent. No jailbreak. No root. No extra hardware. Ships as single native binaries (`agent-iphone` and `agent-iphone-mcp`).

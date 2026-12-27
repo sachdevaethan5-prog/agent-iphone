@@ -7,6 +7,7 @@ members = [
     "crates/agent-iphone-core",
     "crates/agent-iphone-mcp",
     "crates/agent-iphone-cli",
+    "third_party/jktcp",
 ]
 
 [workspace.package]
@@ -136,3 +137,7 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dy
 [workspace.lints.clippy]
 # Keep compatibility across Rust 1.88+ and Rust 1.100+ let-chains clippy style
 collapsible_if = "allow"
+
+# Answers for connections that are closed here. See the top of its Cargo.toml.
+[patch.crates-io]
+jktcp = { path = "third_party/jktcp" }

@@ -1,3 +1,6 @@
+// Changed on 2026-12-24 by sachdevaethan5-prog, from agent-iphone 0.4.31: the `quick_read`, `live`,
+// `hands` and `status_bar` modules, and `TIMING` for `agent-iphone-core`.
+
 //! `agent-iphone-protocol`: Pure-Rust iOS 27+ CoreDevice, RemotePairing, USB/Wi-Fi
 //! userspace tunnel, HID, DisplayService, HEVC MP4 muxer, RemoteAX, and Syslog layer.
 
@@ -12,7 +15,9 @@ pub mod crashes;
 pub mod ddi;
 pub mod display_stream;
 pub mod error;
+pub mod hands;
 pub mod hid_keys;
+pub mod live;
 pub mod live_activity;
 pub mod lockstate;
 pub mod mitm_proxy;
@@ -23,9 +28,12 @@ pub mod pairing;
 pub mod pasteboard_pool;
 pub mod preflight;
 pub mod push_engine;
+mod quick_read;
 pub mod remote_ax;
 pub mod session;
 pub mod slider;
+mod snapshot_read;
+pub mod status_bar;
 pub mod svg_path;
 pub mod syslog;
 pub mod tailnet;
@@ -95,7 +103,7 @@ pub use display_stream::{
     ActiveRecording, DEFAULT_DISPLAY_STREAM_TIMEOUT, DEFAULT_KEYFRAME_STALL_TIMEOUT,
     DEFAULT_ORPHAN_MARKER_TTL_MS, DEFAULT_RCTL_BWE_KBPS, DISCONTINUITY_FIR_COOLDOWN,
     DISPLAY_SERVICE_NAME, DisplayStreamMarker, DisplayStreamMode, HID_VIDEO_GATE_ENV, HidAuthGate,
-    KeyframeStallWatchdog, LiveAudioPacket, LiveHevcFrame, MediaTapAction,
+    KeyframeAsk, KeyframeStallWatchdog, LiveAudioPacket, LiveHevcFrame, MediaTapAction,
     RCTL_FREEZE_PACKET_THRESHOLD, RctlFreezeWatchdog, RecordingStatus, RtcpReceiverStats,
     RtpPacketLossStats, RtpPacketLossTracker, ScreenMediaStream, StreamHealth, StreamStallKind,
     VIDEO_LIVENESS_INTERVAL, VIDEO_RCTL_INTERVAL, VIDEO_STALL_RECOVERY_INTERVAL,
@@ -115,6 +123,7 @@ pub use hid_keys::{
     MOD_LEFT_ALT, MOD_LEFT_CTRL, MOD_LEFT_GUI, MOD_LEFT_SHIFT, TELEPHONY_USAGE_PAGE,
     ascii_char_to_hid, named_key_usage, parse_key_combo, requires_pasteboard_typing,
 };
+pub use live::LiveTap;
 pub use live_activity::{
     LiveActivityAction, LiveActivityInfo, LiveActivityPresentation,
     correlate_bundle_id_from_syslog, extract_live_activities,
@@ -178,7 +187,9 @@ pub use push_engine::{
     DTMOTIOND_FEATURE_SIMULATE_SHAKE, DTMOTIOND_SERVICE, DarwinNotificationName, DarwinPushEngine,
     DarwinPushEvent, DarwinPushSnapshot, DisplayAodState,
 };
-pub use remote_ax::{AxReadOptions, POST_DUMP_QUIESCENCE, REMOTE_AX_SERVICE, RemoteAxConnection};
+pub use remote_ax::{
+    AxReadOptions, POST_DUMP_QUIESCENCE, PageScroll, REMOTE_AX_SERVICE, RemoteAxConnection, TIMING,
+};
 pub use session::{
     ConnectionConfig, DEFAULT_IO_TIMEOUT_SECS, DEFAULT_STREAM_ITEM_TIMEOUT_SECS,
     DRAG_RELEASE_SETTLE, INDIGO_HID_SERVICE_NAME, INDIGO_POST_RELEASE_SETTLE, MIN_TUNNEL_MSS,

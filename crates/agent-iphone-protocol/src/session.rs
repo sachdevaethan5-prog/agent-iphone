@@ -1,3 +1,11 @@
+// Changed on 2026-12-24 by sachdevaethan5-prog, from agent-iphone 0.4.31: a drag keeps the last
+// reading for a quick read (`quick_read.rs`), lines say how long each part of a call took, and
+// reading the screen always asks the phone, also after a reading that failed or gave nothing. What
+// `live.rs` and `hands.rs` need is visible to them. Over Wi-Fi nothing is held back until the phone has
+// confirmed what went before it. Pictures don't make a reading older for the check before a touch, an
+// app is asked for its own name before the phone's list of processes is, and `status` waits longer for
+// its first look. `status_bar` gives what `status_bar.rs` reads.
+
 //! High-level iOS device discovery and CoreDevice / Lockdown / RSD session manager.
 //!
 //! All iOS-specific wire protocol details (usbmuxd, CoreDeviceProxy, userspace TCP tunnel,
@@ -100,7 +108,7 @@ use crate::push_engine::{
     DTMOTIOND_FEATURE_ORIENTATION_CONTROL, DTMOTIOND_FEATURE_SIMULATE_SHAKE, DTMOTIOND_SERVICE,
     DarwinNotificationName, DarwinPushEngine, DarwinPushEvent, DarwinPushSnapshot, DisplayAodState,
 };
-use crate::remote_ax::{AxReadOptions, REMOTE_AX_SERVICE, RemoteAxConnection};
+use crate::remote_ax::{AxReadOptions, PageScroll, REMOTE_AX_SERVICE, RemoteAxConnection};
 use crate::syslog::{SyslogEntry, SyslogFilter, SyslogHandle, SyslogStatus};
 use crate::tailnet::{
     RemotePairingPortSource, TAILNET_PORT_ENV, TailnetTarget, probe_remote_pairing_port_concurrent,
@@ -240,6 +248,20 @@ pub fn hid_u16_to_indigo_normalized(hx: u16, hy: u16) -> (f64, f64) {
 /// Bounded TTL for Darwin-generation-keyed lock classification cache entries.
 const LOCK_CACHE_TTL: Duration = Duration::from_secs(30);
 
+/// Says how long each part of something took, see [`crate::TIMING`].
+pub(crate) struct Laps(std::time::Instant);
+
+impl Laps {
+    pub(crate) fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    pub(crate) fn done(&mut self, part: &str) {
+        debug!(target: crate::TIMING, "part {part} {} ms", self.0.elapsed().as_millis());
+        self.0 = std::time::Instant::now();
+    }
+}
+
 /// Negative-cache cooldown after an accessibility tree read/probe times out so best-effort
 /// preflight probes (`resolve_foreground_context`, `ensure_input_unlocked`, `probe_ax_lock_signal`)
 /// do not stall every subsequent `launch_app` / `act` call on AX-unresponsive iOS builds.
@@ -254,6 +276,13 @@ const AX_REPROBE_FAST_TIMEOUT: Duration = Duration::from_millis(2500);
 /// routinely exceed their local budget over healthy Wi-Fi CoreDevice tunnels (~1.2–1.5s AX RTT)
 /// and must not tear down `ax_conn` or arm the 60s–900s cooldown that disables `ax_fast`.
 const AX_CIRCUIT_BREAKER_MIN_BUDGET: Duration = Duration::from_millis(1500);
+
+/// How long `status` waits for its look at the screen. The first one takes 1.1 to 2 s, and the reading
+/// after it can use it. One that's given up on is lost, and its connection too. With the rest of
+/// `status` it has to stay under the 3 s that getting out of an app that hangs allows.
+fn status_look_budget(has_answered: bool) -> Duration {
+    Duration::from_millis(if has_answered { 1800 } else { 2500 })
+}
 
 pub(crate) fn should_trip_ax_circuit_breaker(timeout: Duration) -> bool {
     timeout >= AX_CIRCUIT_BREAKER_MIN_BUDGET
@@ -1626,7 +1655,7 @@ pub async fn discover_devices_with_options(
 }
 
 /// Dedicated CoreDevice `PasteboardServiceClient` read-only (`PULL`) channel of [`PasteboardPool`].
-struct RsdPasteboardReader {
+pub(crate) struct RsdPasteboardReader {
     client: Mutex<PasteboardServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
     io_timeout: Duration,
 }
@@ -1653,9 +1682,59 @@ impl PasteboardReader for RsdPasteboardReader {
     }
 }
 
+/// The phone's clipboard, as the owner's own keys use it.
+pub(crate) type PhonePasteboard = PasteboardPool<RsdPasteboardReader, RsdPasteboardWriter>;
+
+/// The phone's clipboard, over connections of its own.
+pub(crate) async fn open_pasteboard(
+    tunnel: &mut TunnelTransport,
+    handshake: &mut RsdHandshake,
+    timeout: Duration,
+) -> ProtocolResult<PhonePasteboard> {
+    let reader_client: PasteboardServiceClient<Box<dyn idevice::ReadWrite + 'static>> = tunnel
+        .connect_service_with_timeout(handshake, timeout)
+        .await?;
+
+    let svc_name =
+        <PasteboardServiceClient<Box<dyn idevice::ReadWrite + 'static>> as RsdService>::rsd_service_name();
+    let port = handshake
+        .services
+        .get(svc_name.as_ref())
+        .ok_or_else(|| ProtocolError::Service {
+            service: svc_name.to_string(),
+            message: "service not advertised in RSD handshake".to_string(),
+        })?
+        .port;
+    let writer_xpc = with_io_timeout(
+        timeout,
+        "connect_service(pasteboardservice_writer)",
+        async {
+            let stream = tunnel.connect_port_inner(port).await?;
+            let mut xpc = RemoteXpcClient::new(stream)
+                .await
+                .map_err(ProtocolError::Idevice)?;
+            xpc.do_handshake().await.map_err(ProtocolError::Idevice)?;
+            Ok(xpc)
+        },
+    )
+    .await?;
+
+    Ok(PasteboardPool::new(
+        RsdPasteboardReader {
+            client: Mutex::new(reader_client),
+            io_timeout: timeout,
+        },
+        RsdPasteboardWriter {
+            xpc: Mutex::new(writer_xpc),
+            io_timeout: timeout,
+        },
+        PasteboardPoolConfig::default(),
+    ))
+}
+
 /// Dedicated CoreDevice `RemoteXpcClient` write-only (`SET`) channel of [`PasteboardPool`]
 /// supporting multi-item UTI writes and local-only [`PasteboardSourceMetadata`] stamping.
-struct RsdPasteboardWriter {
+pub(crate) struct RsdPasteboardWriter {
     xpc: Mutex<RemoteXpcClient<Box<dyn idevice::ReadWrite + 'static>>>,
     io_timeout: Duration,
 }
@@ -1921,15 +2000,18 @@ pub struct ProtocolSession {
     usb_provider: Option<UsbmuxdProvider>,
     ax_conn: Option<RemoteAxConnection>,
     syslog: SyslogHandle,
-    hid_gate: Option<HidAuthGate>,
+    pub(crate) hid_gate: Option<HidAuthGate>,
     recording: Option<ActiveRecording>,
     hid_client: Option<UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
     indigo_hid_client: Option<IndigoHidClient<Box<dyn idevice::ReadWrite + 'static>>>,
     app_service_client: Option<AppServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
-    device_info_client: Option<CoreDeviceServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
+    pub(crate) device_info_client:
+        Option<CoreDeviceServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
     touch_primed: bool,
     active_touch_contacts: Option<ActiveTouchContacts>,
     active_display_id: Option<i64>,
+    /// Its pixels, whichever way it's held, once the phone has said them.
+    pub(crate) screen: Option<(u32, u32)>,
     active_display_unique_id: Option<String>,
     screen_capture_client:
         Option<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite + 'static>>>,
@@ -1953,7 +2035,8 @@ pub struct ProtocolSession {
     heartbeat_monitor: Option<LiveHeartbeatMonitor>,
     location_sim: Option<ActiveLocationSimulation>,
     geometry_fence: GestureGeometryFence,
-    warmup_policy: HidWarmupPolicy,
+    status_bar: crate::status_bar::Watch,
+    pub(crate) warmup_policy: HidWarmupPolicy,
     io_timeout: Duration,
 }
 
@@ -2051,6 +2134,7 @@ impl ProtocolSession {
             touch_primed: false,
             active_touch_contacts: None,
             active_display_id: None,
+            screen: None,
             active_display_unique_id: None,
             screen_capture_client: None,
             screencapture_jpeg_unsupported: false,
@@ -2073,6 +2157,7 @@ impl ProtocolSession {
             heartbeat_monitor: None,
             location_sim: None,
             geometry_fence: GestureGeometryFence::new(),
+            status_bar: Default::default(),
             warmup_policy: HidWarmupPolicy::default(),
             io_timeout,
         }
@@ -2124,6 +2209,8 @@ impl ProtocolSession {
         if unique_id.is_some() {
             self.active_display_unique_id = unique_id;
         }
+        let (width, height, ..) = parse_display_info_fields(disp_json);
+        self.screen = width.zip(height).or(self.screen);
     }
 
     fn sync_supervisor_invalidation(&mut self) {
@@ -2415,6 +2502,7 @@ impl ProtocolSession {
             )));
         }
 
+        let mut laps = Laps::start();
         let mut effective_port = port;
         if port == DEFAULT_WIFI_PAIRING_PORT
             && let Ok(parsed_ip) = ip.parse::<IpAddr>()
@@ -2428,6 +2516,7 @@ impl ProtocolSession {
             .await;
             effective_port = probed_port;
         }
+        laps.done("find port");
         let scoped_ep = ScopedEndpoint::parse(ip, effective_port).ok();
         let mut last_err = String::new();
         let mut timed_out = false;
@@ -2446,6 +2535,7 @@ impl ProtocolSession {
                         .await
                         .map_err(|e| format!("TCP connect to {target_addr} failed: {e}"))?
                 };
+                let _ = stream.set_nodelay(true);
                 let socket = RpPairingSocket::new(stream);
                 let mut client = RemotePairingClient::new(socket, CLIENT_LABEL);
                 client.attempt_pair_verify().await.map_err(|e| {
@@ -2458,6 +2548,7 @@ impl ProtocolSession {
                     .create_tcp_listener()
                     .await
                     .map_err(|e| format!("RemotePairing create_tcp_listener failed: {e}"))?;
+                laps.done("verify pairing");
                 // Preserve SocketAddrV6::scope_id across the secondary tunnel data-port hop (`idevice #107`).
                 let data_stream = if let Some(ep) = scoped_ep {
                     let hopped = ep.with_port(data_port);
@@ -2469,6 +2560,10 @@ impl ProtocolSession {
                         format!("TCP connect to tunnel data port {data_port} failed: {e}")
                     })?
                 };
+                // Everything goes through this one, in small pieces: a finger that moves, and the word
+                // that a picture came. Without this each piece waits until the phone has confirmed the
+                // one before it.
+                let _ = data_stream.set_nodelay(true);
                 let tunnel =
                     rp_tunnel::connect_tls_psk_tunnel_native(data_stream, client.encryption_key())
                         .await
@@ -2495,6 +2590,7 @@ impl ProtocolSession {
                 let handshake = RsdHandshake::new(rsd_stream)
                     .await
                     .map_err(|e| format!("RSD handshake failed: {e}"))?;
+                laps.done("tunnel");
 
                 let mut sess = Self::from_established(
                     candidate_udid.clone(),
@@ -2505,7 +2601,9 @@ impl ProtocolSession {
                     timeout,
                 );
                 Box::pin(sess.start_darwin_push_listener()).await;
+                laps.done("listen to notifications");
                 Box::pin(sess.start_supervisor_and_heartbeat(scoped_ep)).await;
+                laps.done("supervisor");
                 Ok::<Self, String>(sess)
             })
             .await;
@@ -3095,7 +3193,7 @@ impl ProtocolSession {
     /// This is the one piece of lock-adjacent telemetry that this iOS build does
     /// expose (`getlockstate` answers "not implemented"), and it distinguishes a
     /// sleeping display from an awake one.
-    async fn probe_backlight(&mut self) -> DisplayAodState {
+    pub(crate) async fn probe_backlight(&mut self) -> DisplayAodState {
         let now = std::time::Instant::now();
         if let Some((probed_at, state)) = self.last_backlight_probe
             && now.saturating_duration_since(probed_at) < BACKLIGHT_PROBE_CACHE_TTL
@@ -3222,6 +3320,7 @@ impl ProtocolSession {
         let mut disp_json = serde_json::Value::Null;
         let mut lock_res: LockStateResult;
         let timeout = self.io_timeout;
+        let mut laps = Laps::start();
 
         if self.handshake.services.contains_key(DEVICE_INFO_SERVICE) {
             match self
@@ -3240,6 +3339,7 @@ impl ProtocolSession {
                     debug!("getdeviceinfo failed (continuing with partial info): {err}");
                 }
             }
+            laps.done("device info");
             match self
                 .invoke_device_info_cached(
                     "com.apple.coredevice.feature.getdisplayinfo",
@@ -3258,6 +3358,7 @@ impl ProtocolSession {
                     debug!("getdisplayinfo failed (continuing with partial info): {err}");
                 }
             }
+            laps.done("display info");
             if self.getlockstate_unsupported {
                 if let Some(push_locked) = self.darwin_push.snapshot().await.known_lock_state() {
                     lock_res = crate::lockstate::LockStateResult {
@@ -3304,11 +3405,12 @@ impl ProtocolSession {
             lock_res = fallback_on_lockstate_error("deviceinfo service unavailable", None);
         }
 
+        laps.done("lock state");
         if lock_res.locked.is_none() {
             // When `getlockstate` is unimplemented (e.g. iOS 27.2.1/27.3) and Darwin push has not
             // observed a lock transition yet, combine the already-fetched `backlightState` with a
-            // tightly bounded RemoteAX probe so `status` and `home` escape accurately distinguish
-            // unlocked apps, CoverSheet lock screens, and sleeping displays within <2s.
+            // bounded RemoteAX probe so `status` and `home` escape accurately distinguish
+            // unlocked apps, CoverSheet lock screens, and sleeping displays.
             let aod_state = disp_json
                 .get("backlightState")
                 .and_then(|v| v.as_str())
@@ -3320,8 +3422,10 @@ impl ProtocolSession {
             let ax_probe = if aod_state.is_non_interactive() {
                 AxProbeSignal::Unavailable
             } else {
-                self.probe_ax_lock_signal_with_budget(Duration::from_millis(1800))
-                    .await
+                self.probe_ax_lock_signal_with_budget(status_look_budget(
+                    self.ax_breaker.ever_succeeded,
+                ))
+                .await
             };
             let snap = self.darwin_push.snapshot().await;
             let evaluated = evaluate_effective_lock_state(&EffectiveLockInputs {
@@ -3336,6 +3440,7 @@ impl ProtocolSession {
             }
         }
 
+        laps.done("lock state by screen");
         if let Some(w) = lock_res.warning.take() {
             warnings.push(w);
         }
@@ -3573,8 +3678,20 @@ impl ProtocolSession {
     /// rejects `requestedFormat = "jpeg"`. Automatically normalizes 16-bit Display-P3 PNGs to
     /// 8-bit PNGs off the Tokio worker thread when `jpeg == false` (or on PNG fallback).
     pub async fn screenshot(&mut self, jpeg: bool) -> ProtocolResult<Vec<u8>> {
+        let started = std::time::Instant::now();
+        let picture = self.take_screenshot(jpeg).await;
+        if let Some(conn) = &self.ax_conn {
+            conn.pictured(started.elapsed()).await;
+        }
+        picture
+    }
+
+    async fn take_screenshot(&mut self, jpeg: bool) -> ProtocolResult<Vec<u8>> {
+        let mut laps = Laps::start();
         if jpeg && !self.screencapture_jpeg_unsupported {
-            match self.take_screenshot_on_cached_client(true).await {
+            let taken = self.take_screenshot_on_cached_client(true).await;
+            laps.done("picture as jpeg");
+            match taken {
                 Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
                 Ok(_) => {
                     debug!("device returned empty JPEG screenshot; caching PNG fallback");
@@ -3588,7 +3705,10 @@ impl ProtocolSession {
             }
         }
         let bytes = self.take_screenshot_on_cached_client(false).await?;
-        normalize_png_16bit_to_8bit_async(bytes).await
+        laps.done("picture as png");
+        let picture = normalize_png_16bit_to_8bit_async(bytes).await;
+        laps.done("picture converted");
+        picture
     }
 
     /// List installed applications via CoreDevice `AppServiceClient` (streaming with non-streaming fallback).
@@ -4101,6 +4221,12 @@ impl ProtocolSession {
         }
     }
 
+    async fn invalidate_ax_cache_after_drag(&self) {
+        if let Some(ref conn) = self.ax_conn {
+            conn.invalidate_cache_after_drag().await;
+        }
+    }
+
     /// Ensure CoreDevice `DisplayService` auth gate is open before UniversalHID touch/keyboard.
     ///
     /// On iOS 27+, `dtuhidd` drops `UniversalHidServiceClient` touch reports unless a
@@ -4361,6 +4487,44 @@ impl ProtocolSession {
             self.touch_primed = true;
         }
         Ok(self.hid_client.as_mut().unwrap())
+    }
+
+    /// The way to the owner's own finger and keys, for as long as this connection lasts.
+    pub(crate) fn hands_door(&self) -> crate::hands::HandsDoor {
+        crate::hands::HandsDoor {
+            tunnel: self.tunnel.clone(),
+            handshake: self.handshake.clone(),
+            timeout: self.io_timeout,
+            touch: self.resolved_touch_transport().1,
+            attach: self.warmup_policy.keyboard_attach_settle,
+        }
+    }
+
+    /// What's known of the phone's status bar now, at once. How strong everything is gets read again, and
+    /// from then on `told` has whatever else changes, until [`Self::end_status_bar`]. Not while the
+    /// phone's log is being read by [`Self::start_syslog`].
+    pub fn status_bar(&mut self, told: &crate::status_bar::Told) -> serde_json::Value {
+        if !self.syslog.is_running() {
+            let door = crate::status_bar::Door {
+                tunnel: self.tunnel.clone(),
+                handshake: self.handshake.clone(),
+                timeout: self.io_timeout,
+            };
+            let news = self.darwin_push.subscribe();
+            self.status_bar.look(door, news, told);
+        }
+        self.status_bar.said()
+    }
+
+    /// Stop listening. The phone knows when this returns.
+    pub async fn end_status_bar(&mut self) {
+        self.status_bar.end().await;
+    }
+
+    /// What was read from the screen before is old.
+    pub async fn forget_screen(&mut self) -> ProtocolResult<()> {
+        self.invalidate_ax_cache().await;
+        Ok(())
     }
 
     async fn send_tap_pulse(
@@ -4698,8 +4862,12 @@ impl ProtocolSession {
         let timeout = self.io_timeout + extra;
         self.active_touch_contacts = Some(ActiveTouchContacts::IndigoSingle(end_pt.0, end_pt.1));
         let first_attempt = with_io_timeout(timeout, "hid_drag(indigo)", async {
+            let mut laps = Laps::start();
             let indigo = self.ensure_indigo_hid_client(timeout).await?;
-            Self::send_indigo_drag_frames(indigo, x1, y1, x2, y2, clamped_duration, steps).await
+            laps.done("touch client");
+            Self::send_indigo_drag_frames(indigo, x1, y1, x2, y2, clamped_duration, steps).await?;
+            laps.done("drag");
+            Ok(())
         })
         .await;
         if let Err(err) = first_attempt {
@@ -4724,7 +4892,7 @@ impl ProtocolSession {
         }
         self.active_touch_contacts = None;
         tokio::time::sleep(INDIGO_POST_RELEASE_SETTLE).await;
-        self.invalidate_ax_cache().await;
+        self.invalidate_ax_cache_after_drag().await;
         Ok(())
     }
 
@@ -4738,7 +4906,9 @@ impl ProtocolSession {
         duration_secs: f64,
         steps: usize,
     ) -> ProtocolResult<()> {
+        let mut laps = Laps::start();
         self.ensure_hid_gate().await;
+        laps.done("touch gate");
         self.auto_lift_stale_contacts().await;
         let clamped_duration = if duration_secs.is_finite() {
             duration_secs.clamp(0.0, 30.0)
@@ -4792,7 +4962,7 @@ impl ProtocolSession {
         }
         self.active_touch_contacts = None;
         tokio::time::sleep(TOUCH_POST_RELEASE_SETTLE).await;
-        self.invalidate_ax_cache().await;
+        self.invalidate_ax_cache_after_drag().await;
         Ok(())
     }
 
@@ -5302,7 +5472,7 @@ impl ProtocolSession {
     }
 
     /// Send a single key chord on an active `UniversalHidServiceClient` virtual keyboard.
-    async fn send_main_keyboard_chord(
+    pub(crate) async fn send_main_keyboard_chord(
         hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite + 'static>>,
         kb: &mut idevice::services::core_device::MainKeyboardService,
         modifiers: &[u16],
@@ -5425,48 +5595,7 @@ impl ProtocolSession {
         if let Some(ref pool) = self.pasteboard_pool {
             return Ok(pool.clone());
         }
-        let timeout = self.io_timeout;
-        let reader_client: PasteboardServiceClient<Box<dyn idevice::ReadWrite + 'static>> = self
-            .tunnel
-            .connect_service_with_timeout(&mut self.handshake, timeout)
-            .await?;
-
-        let svc_name =
-            <PasteboardServiceClient<Box<dyn idevice::ReadWrite + 'static>> as RsdService>::rsd_service_name();
-        let port = self
-            .handshake
-            .services
-            .get(svc_name.as_ref())
-            .ok_or_else(|| ProtocolError::Service {
-                service: svc_name.to_string(),
-                message: "service not advertised in RSD handshake".to_string(),
-            })?
-            .port;
-        let writer_xpc = with_io_timeout(
-            timeout,
-            "connect_service(pasteboardservice_writer)",
-            async {
-                let stream = self.tunnel.connect_port_inner(port).await?;
-                let mut xpc = RemoteXpcClient::new(stream)
-                    .await
-                    .map_err(ProtocolError::Idevice)?;
-                xpc.do_handshake().await.map_err(ProtocolError::Idevice)?;
-                Ok(xpc)
-            },
-        )
-        .await?;
-
-        let pool = PasteboardPool::new(
-            RsdPasteboardReader {
-                client: Mutex::new(reader_client),
-                io_timeout: timeout,
-            },
-            RsdPasteboardWriter {
-                xpc: Mutex::new(writer_xpc),
-                io_timeout: timeout,
-            },
-            PasteboardPoolConfig::default(),
-        );
+        let pool = open_pasteboard(&mut self.tunnel, &mut self.handshake, self.io_timeout).await?;
         self.pasteboard_pool = Some(pool.clone());
         Ok(pool)
     }
@@ -6153,7 +6282,20 @@ impl ProtocolSession {
         }
     }
 
-    async fn ensure_live_media_tap(&mut self, require_video: bool) -> ProtocolResult<()> {
+    /// A stream that ended by itself is let go of, so the next one starts fresh.
+    pub(crate) async fn drop_dead_gate(&mut self) {
+        if self.hid_gate.as_ref().is_some_and(|g| !g.is_alive())
+            && let Some(gate) = self.hid_gate.take()
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(3), gate.stop()).await;
+            self.reset_hid_client();
+        }
+    }
+
+    pub(crate) async fn ensure_live_media_tap(
+        &mut self,
+        require_video: bool,
+    ) -> ProtocolResult<()> {
         let action = plan_media_tap_transition(
             self.recording.is_some(),
             self.hid_gate.as_ref().map(HidAuthGate::has_video),
@@ -6264,16 +6406,25 @@ impl ProtocolSession {
     }
 
     async fn open_ax_connection(&mut self, open_timeout: Duration) -> ProtocolResult<()> {
-        let conn = match &mut self.tunnel {
+        let mut laps = Laps::start();
+        self.ax_conn = Some(self.new_ax_connection(open_timeout).await?);
+        laps.done("open accessibility");
+        Ok(())
+    }
+
+    /// One more accessibility connection, that nothing else here uses.
+    pub(crate) async fn new_ax_connection(
+        &mut self,
+        timeout: Duration,
+    ) -> ProtocolResult<RemoteAxConnection> {
+        match &mut self.tunnel {
             TunnelTransport::Adapter(handle) => {
-                RemoteAxConnection::open(&self.handshake, handle, open_timeout).await?
+                RemoteAxConnection::open(&self.handshake, handle, timeout).await
             }
             TunnelTransport::TunneldIp(ip) => {
-                RemoteAxConnection::open(&self.handshake, ip, open_timeout).await?
+                RemoteAxConnection::open(&self.handshake, ip, timeout).await
             }
-        };
-        self.ax_conn = Some(conn);
-        Ok(())
+        }
     }
 
     /// Best-effort tightly bounded AX probe for preflight guards (`resolve_foreground_context`,
@@ -6308,6 +6459,25 @@ impl ProtocolSession {
     pub async fn read_ax_screen_probe(
         &mut self,
         max_age: Option<Duration>,
+        timeout: Duration,
+    ) -> ProtocolResult<(u64, AxScreen)> {
+        self.probe_ax_screen(max_age, false, timeout).await
+    }
+
+    /// The same for the check right before a touch. A picture that was taken since the last reading
+    /// makes that no older.
+    pub async fn read_ax_screen_before_touch(
+        &mut self,
+        max_age: Duration,
+        timeout: Duration,
+    ) -> ProtocolResult<(u64, AxScreen)> {
+        self.probe_ax_screen(Some(max_age), true, timeout).await
+    }
+
+    async fn probe_ax_screen(
+        &mut self,
+        max_age: Option<Duration>,
+        but_pictures: bool,
         timeout: Duration,
     ) -> ProtocolResult<(u64, AxScreen)> {
         self.sync_supervisor_invalidation();
@@ -6370,17 +6540,23 @@ impl ProtocolSession {
                 initial_dump_only: true,
                 include_offscreen: false,
                 raw: false,
+                but_pictures,
                 timeout: rem,
             }),
         )
         .await;
+        // Closing it takes the phone no time, so there's nothing to hold off for.
+        let trip_breaker = trip_breaker && !conn.is_closed();
         match read_res {
             Ok(Ok((seq, mut screen))) => {
                 self.clear_ax_unhealthy();
+                let mut laps = Laps::start();
                 self.enrich_ax_app_bundle_ids(&mut screen).await;
+                laps.done("app name");
                 Ok((seq, screen))
             }
             Ok(Err(err @ (ProtocolError::AxTimeout(_) | ProtocolError::Timeout(_)))) => {
+                // A closed one is opened again by the next that needs it.
                 if trip_breaker {
                     self.ax_conn = None;
                     self.note_ax_timeout();
@@ -6417,11 +6593,9 @@ impl ProtocolSession {
         raw: bool,
     ) -> ProtocolResult<(u64, AxScreen)> {
         self.sync_supervisor_invalidation();
-        if self.ax_breaker.is_unhealthy_at(std::time::Instant::now()) {
-            return Err(ProtocolError::AxTimeout(
-                "AX read skipped during recent AX-timeout cooldown".into(),
-            ));
-        }
+        // The cooldown is for the checks that run before something else (`read_ax_screen_probe`).
+        // Whoever wants to know what's on the screen always gets the phone asked: another app may
+        // be in front by now. After a timeout that has a shorter limit, see below.
         let current_ax_epoch = self.ax_invalidation_epoch.load(Ordering::Acquire);
         if current_ax_epoch != self.last_seen_ax_invalidation_epoch {
             self.last_seen_ax_invalidation_epoch = current_ax_epoch;
@@ -6474,7 +6648,13 @@ impl ProtocolSession {
                 | ProtocolError::Timeout(_)
                 | ProtocolError::Io(_)),
             ) => {
-                if prior_timeout_streak {
+                // A connection the phone closed says nothing about how quickly it answers.
+                let closed = matches!(err, ProtocolError::Io(_))
+                    || self
+                        .ax_conn
+                        .as_ref()
+                        .is_none_or(RemoteAxConnection::is_closed);
+                if prior_timeout_streak && !closed {
                     self.ax_conn = None;
                     self.note_ax_timeout();
                     return Err(ProtocolError::AxTimeout(err.to_string()));
@@ -6489,7 +6669,12 @@ impl ProtocolSession {
                 }
                 if let Err(open_err) = self.open_ax_connection(open_timeout).await {
                     self.ax_conn = None;
-                    self.note_ax_timeout();
+                    if matches!(
+                        open_err,
+                        ProtocolError::Timeout(_) | ProtocolError::AxTimeout(_)
+                    ) {
+                        self.note_ax_timeout();
+                    }
                     return Err(ProtocolError::AxTimeout(open_err.to_string()));
                 }
                 let retry_timeout = self.io_timeout.min(Duration::from_secs(5));
@@ -6509,8 +6694,11 @@ impl ProtocolSession {
                 if retry.is_err() {
                     // Never leave a known-stalled stream cached, and arm negative cooldown so
                     // best-effort preflight probes don't keep stalling subsequent actions.
+                    let closed = conn.is_closed();
                     self.ax_conn = None;
-                    self.note_ax_timeout();
+                    if !closed {
+                        self.note_ax_timeout();
+                    }
                 }
                 retry
             }
@@ -6518,7 +6706,9 @@ impl ProtocolSession {
         };
         let (seq, mut screen) = result?;
         self.clear_ax_unhealthy();
+        let mut laps = Laps::start();
         self.enrich_ax_app_bundle_ids(&mut screen).await;
+        laps.done("app name");
         Ok((seq, screen))
     }
 
@@ -6573,6 +6763,7 @@ impl ProtocolSession {
                 initial_dump_only: true,
                 include_offscreen,
                 raw,
+                but_pictures: false,
                 timeout: read_timeout,
             })
             .await;
@@ -6588,8 +6779,27 @@ impl ProtocolSession {
             }
             Err(other) => return Err(other),
         };
+        let mut laps = Laps::start();
         self.enrich_ax_app_bundle_ids(&mut screen).await;
+        laps.done("app name");
         Ok((seq, screen))
+    }
+
+    /// Scroll the list on the screen by a page without a touch, and read what that brought. See
+    /// [`RemoteAxConnection::scroll_page`].
+    pub async fn scroll_page(&mut self, up: bool, timeout: Duration) -> ProtocolResult<PageScroll> {
+        self.sync_supervisor_invalidation();
+        if self
+            .ax_conn
+            .as_ref()
+            .is_none_or(RemoteAxConnection::is_closed)
+        {
+            self.open_ax_connection(timeout).await?;
+        }
+        let conn = self.ax_conn.as_ref().unwrap();
+        let mut page = conn.scroll_page(up, timeout).await?;
+        self.enrich_ax_app_bundle_ids(&mut page.screen).await;
+        Ok(page)
     }
 
     /// Execute a native RemoteAX action (e.g. [`AxAction::Press`], [`AxAction::Activate`])
@@ -6663,6 +6873,21 @@ impl ProtocolSession {
                 }
             } else if !missing_pids.contains(&pid) {
                 missing_pids.push(pid);
+            }
+        }
+        if let Some(conn) = self.ax_conn.as_ref() {
+            for app in &mut screen.apps {
+                let Ok(pid) = u32::try_from(app.pid) else {
+                    continue;
+                };
+                if missing_pids.contains(&pid)
+                    && let Some(id) = conn.bundle_id(app.pid).await
+                {
+                    self.process_bundle_cache
+                        .insert_pid(pid, Some(id.clone()), now);
+                    app.bundle_id = Some(id);
+                    missing_pids.retain(|p| *p != pid);
+                }
             }
         }
         if missing_pids.is_empty() {
@@ -7259,6 +7484,7 @@ impl ProtocolSession {
     /// Start background system log capture via USB `OsTraceRelayClient` or Wi-Fi RSD
     /// (`com.apple.os_trace_relay.shim.remote`).
     pub async fn start_syslog(&mut self, pid: Option<u32>) -> ProtocolResult<SyslogStatus> {
+        self.end_status_bar().await;
         let timeout = self.io_timeout;
         let usb_probe_timeout = (timeout / 2).min(Duration::from_secs(5));
         let mut rx = with_io_timeout(timeout, "start_syslog", async {
@@ -7688,6 +7914,8 @@ impl ProtocolSession {
         };
 
         self.invalidate_ax_cache().await;
+        // Another app is in front now, as after `launch_app`.
+        self.reset_transient_ax_cooldown();
         Ok((resolved.bundle_id, pid))
     }
 
@@ -9654,7 +9882,7 @@ pub async fn pair_remote_over_usb(udid_filter: Option<&str>) -> ProtocolResult<(
 pub type SharedProtocolSession = Arc<Mutex<Option<ProtocolSession>>>;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn unlock_wait_budget_parsing_is_strict() {
@@ -10907,6 +11135,83 @@ mod tests {
             estimate_stroke_batch_frames(&[seg]),
             prepared.trajectory.len() + 7
         );
+    }
+
+    use crate::remote_ax::tests::{AFTER, BEFORE, Phone};
+
+    pub(crate) async fn session_with(phone: &Arc<Phone>) -> ProtocolSession {
+        ProtocolSession::from_established(
+            "made-up".into(),
+            crate::types::TransportKind::Mock,
+            phone.serve().await,
+            TunnelTransport::TunneldIp(std::net::Ipv4Addr::LOCALHOST.into()),
+            None,
+            Duration::from_secs(30),
+        )
+    }
+
+    async fn first_text(session: &mut ProtocolSession) -> ProtocolResult<f64> {
+        let (_, screen) = session.read_ax_screen(None, false, false, false).await?;
+        let mut texts = screen.elements.iter();
+        let first = texts.find(|e| e.label.as_deref() == Some("First"));
+        Ok(first.unwrap().frame.unwrap().y)
+    }
+
+    #[tokio::test]
+    async fn a_screen_that_closed_accessibility_does_not_stop_the_next_reading() {
+        let phone = Phone::new();
+        let mut session = session_with(&phone).await;
+        phone.closes.store(true, Ordering::SeqCst);
+        // What `device_info` does to find out whether it's locked, then two readings.
+        let probe = session.read_ax_screen_probe(None, Duration::from_millis(1800));
+        assert!(probe.await.is_err());
+        assert!(first_text(&mut session).await.is_err());
+        assert!(first_text(&mut session).await.is_err());
+        phone.closes.store(false, Ordering::SeqCst);
+        assert_eq!(first_text(&mut session).await.unwrap(), 200.0);
+        // It never failed to answer in time, so nothing that looks before an action is held off.
+        assert!(!session.ax_breaker.has_prior_timeout_streak());
+    }
+
+    #[tokio::test]
+    async fn a_screen_that_gave_nothing_does_not_stop_the_next_reading() {
+        let phone = Phone::new();
+        let mut session = session_with(&phone).await;
+        *phone.shows.lock().unwrap() = crate::quick_read::made_up::nothing();
+        let probe = session.read_ax_screen_probe(None, Duration::from_millis(1500));
+        assert!(probe.await.is_err());
+        phone.show(&BEFORE);
+        assert_eq!(first_text(&mut session).await.unwrap(), 200.0);
+    }
+
+    #[tokio::test]
+    async fn a_picture_says_how_long_it_took() {
+        let phone = Phone::new();
+        let mut session = session_with(&phone).await;
+        first_text(&mut session).await.unwrap();
+        // This phone has no pictures, and finding that out takes its time too.
+        assert!(session.screenshot(true).await.is_err());
+        let conn = session.ax_conn.as_ref().unwrap();
+        assert!(!crate::remote_ax::tests::pictures(conn).await.is_zero());
+    }
+
+    #[tokio::test]
+    async fn a_closed_accessibility_connection_is_opened_again() {
+        let phone = Phone::new();
+        let mut session = session_with(&phone).await;
+        for (noticed, late_before) in [(true, false), (false, false), (true, true), (false, true)] {
+            phone.show(&BEFORE);
+            assert_eq!(first_text(&mut session).await.unwrap(), 200.0);
+            if late_before {
+                session.note_ax_timeout();
+            }
+            phone.show(&AFTER);
+            phone.hang_up.notify_waiters();
+            if noticed {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(first_text(&mut session).await.unwrap(), 500.0);
+        }
     }
 
     #[test]

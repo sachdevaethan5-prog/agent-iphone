@@ -1,3 +1,6 @@
+// Changed on 2026-12-24 by sachdevaethan5-prog, from agent-iphone 0.4.31: `scroll_page` in what
+// `phone_act` says it can do.
+
 //! Compile-time MCP tool input schemas (`serde` + `schemars`) for the `phone_*` tool suite.
 //!
 //! Matches `src/agent_iphone/mcp_server.py::build_tool_schemas` 1:1.
@@ -1310,7 +1313,7 @@ fn build_raw_tool_definitions(control_enabled: bool) -> Vec<McpToolDefinition> {
         },
         McpToolDefinition {
             name: "phone_act".into(),
-            description: format!("Perform one UI, HID, or device action (`tap`, `double_tap`, `long_press`, `fill`, `swipe`, `drag`, `stroke`, `strokes`, `svg_path`, `slider`, `type_text`, `press_key`, `press_button`, `home`, `rotate`, `launch_app`, `terminate_app`, `ax_press`, `ax_action`, `handle_alert`, `clipboard_set`, `pinch`, `scroll`, `webview_eval`, `open_url`, `install_app`, `uninstall_app`, `set_location`, `clear_location`, `set_appearance`). Use this for single actions targeting an observed `ref`/`label`/coordinate. Do not use it for multi-step flows (use `phone_batch` or `phone_script`), passwords/PINs/OTPs (use `phone_fill_secret`), or multi-device actions (use `phone_canvas`). Returns action outcome and optional post-action observation. Mutating ({control_note})."),
+            description: format!("Perform one UI, HID, or device action (`tap`, `double_tap`, `long_press`, `fill`, `swipe`, `drag`, `stroke`, `strokes`, `svg_path`, `slider`, `type_text`, `press_key`, `press_button`, `home`, `rotate`, `launch_app`, `terminate_app`, `ax_press`, `ax_action`, `handle_alert`, `clipboard_set`, `pinch`, `scroll`, `scroll_page` (moves the list on the screen by one page without a touch, `direction` `up` shows what is above, and answers with the new screen, `moved` and `at_end`), `webview_eval`, `open_url`, `install_app`, `uninstall_app`, `set_location`, `clear_location`, `set_appearance`). Use this for single actions targeting an observed `ref`/`label`/coordinate. Do not use it for multi-step flows (use `phone_batch` or `phone_script`), passwords/PINs/OTPs (use `phone_fill_secret`), or multi-device actions (use `phone_canvas`). Returns action outcome and optional post-action observation. Mutating ({control_note})."),
             input_schema: schema_json::<ActParams>(),
         },
         McpToolDefinition {

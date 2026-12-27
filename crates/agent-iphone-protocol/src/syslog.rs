@@ -1,3 +1,6 @@
+// Changed on 2026-12-25 by sachdevaethan5-prog, from agent-iphone 0.4.31: it says whether it's running, for
+// `status_bar.rs`.
+
 //! Bounded system log ring buffer with monotonic `seq` cursor and live
 //! `OsTraceRelay` / `SyslogRelay` capture.
 
@@ -277,6 +280,10 @@ impl SyslogHandle {
             old.abort();
         }
         self.task = Some(handle);
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     pub async fn stop(&mut self) {

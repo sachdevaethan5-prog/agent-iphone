@@ -1,3 +1,8 @@
+// Changed on 2026-12-24 by sachdevaethan5-prog, from agent-iphone 0.4.31: `live/start`, `live/stop` and
+// `live/status` (what the phone's status bar shows, `status_bar.rs`), only for the program that started this
+// one, with AGENT_IPHONE_LIVE=1. While the owner uses the phone in that program's window, a tool that
+// would do something on it waits, or is told no.
+
 //! Reusable MCP JSON-RPC 2.0 stdio/HTTP server dispatching the `phone_*` tool suite
 //! to `agent_iphone_core::PhoneClient`.
 
@@ -22,9 +27,10 @@ use agent_iphone_core::{
     call_ipc, current_process_identity, device_runtime_dir_for, find_script, is_daemon_unreachable,
     list_scripts, parse_canvas_device_specs, run_script,
 };
+use agent_iphone_protocol::status_bar::Told;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, broadcast::error::RecvError};
 
 use crate::audio::{
     AudioTranscriber, AudioTranscriberConfig, DEFAULT_SILENCE_GATE_DBFS, confine_audio_path,
@@ -79,6 +85,8 @@ const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDIO_CONCURRENT_REQUESTS: usize = 64;
 /// Graceful drain window for in-flight requests after stdin reaches EOF.
 const STDIO_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long ending what listens for the status bar may take then.
+const STATUS_END: Duration = Duration::from_secs(2);
 
 struct InFlightRequest {
     token: u64,
@@ -109,6 +117,9 @@ pub struct McpServer {
     next_flight_token: AtomicU64,
     subscribed_resources: Arc<std::sync::Mutex<HashSet<String>>>,
     supports_resource_push: Arc<AtomicBool>,
+    pub(crate) live: Option<crate::live::Live>,
+    /// What the phone's status bar shows, once `live/status` asked for it.
+    status_bar: Told,
 }
 
 fn next_mcp_session_key() -> String {
@@ -256,6 +267,8 @@ impl McpServer {
             next_flight_token: AtomicU64::new(1),
             subscribed_resources: Arc::new(std::sync::Mutex::new(HashSet::new())),
             supports_resource_push: Arc::new(AtomicBool::new(false)),
+            live: crate::live::Live::from_env(),
+            status_bar: Told::new(64),
         }
     }
 
@@ -527,6 +540,11 @@ impl McpServer {
     /// in-process `DisplayService` streams and keep-awake tasks to sleep.
     pub async fn teardown_on_shutdown(&self) {
         self.abort_all_in_flight();
+        if let Some(live) = &self.live {
+            live.stop().await;
+            // The phone has one log for everybody, and one that isn't ended keeps it from the next.
+            let _ = tokio::time::timeout(STATUS_END, self.client.end_status_bar()).await;
+        }
         let ephemeral_key = (self.ephemeral_session_key && self.client.policy().allow_control)
             .then_some(self.default_session_key.as_str());
         if let (Some(sk), Some(endpoint)) = (ephemeral_key, self.daemon_endpoint.as_ref()) {
@@ -674,6 +692,24 @@ impl McpServer {
                             push_rx = None;
                             tokio::time::sleep(Duration::from_millis(500)).await;
                         }
+                    }
+                }
+            })
+        });
+
+        // Whoever asked for the status bar is told when it changes, and nothing in between.
+        let _status_task = AbortOnDrop({
+            let (writer, mut told) = (Arc::clone(&writer), self.status_bar.subscribe());
+            tokio::spawn(async move {
+                loop {
+                    let bar = match told.recv().await {
+                        Ok(bar) => bar,
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => return,
+                    };
+                    let bar = serde_json::json!({ "jsonrpc": "2.0", "method": "live/status", "params": bar });
+                    if write_json_line(&writer, &bar).await.is_err() {
+                        return;
                     }
                 }
             })
@@ -1028,6 +1064,26 @@ impl McpServer {
                 }))
             }
             "ping" => Ok(serde_json::json!({})),
+            "live/start" if self.live.is_some() => {
+                let live = self.live.as_ref().expect("just checked");
+                let started = live.start(&self.client, &params).await;
+                started.map_err(|e| serde_json::json!({ "code": -32000, "message": e }))
+            }
+            "live/stop" if self.live.is_some() => {
+                self.live.as_ref().expect("just checked").stop().await;
+                Ok(serde_json::json!({}))
+            }
+            "live/status" if self.live.is_some() => {
+                if params["on"] == false {
+                    self.client.end_status_bar().await;
+                    Ok(serde_json::json!({}))
+                } else {
+                    let read = self.client.status_bar(&self.status_bar).await;
+                    read.map_err(
+                        |e| serde_json::json!({ "code": -32000, "message": e.to_string() }),
+                    )
+                }
+            }
             "tools/list" => Ok(serde_json::json!({ "tools": self.active_tools() })),
             "resources/list" => Ok(serde_json::json!({
                 "resources": [
@@ -1266,6 +1322,19 @@ impl McpServer {
             .map(ToString::to_string);
 
         let is_mutating = tool_requires_control(name, &validated_args);
+
+        // The owner's own finger first. Kept until the tool is done. Stopping and pausing never wait.
+        let op = validated_args["op"].as_str().unwrap_or(name);
+        let waits = is_mutating
+            && !matches!(name, "phone_control_lock" | "phone_pause" | "phone_estop")
+            && !(name == "phone_control" && matches!(op, "lock" | "pause" | "estop"));
+        let _turn = match &self.live {
+            Some(live) if waits => match live.tool().await {
+                Ok(turn) => Some(turn),
+                Err(e) => return tool_error_result(&e),
+            },
+            _ => None,
+        };
 
         match Box::pin(self.dispatch_tool(name, validated_args)).await {
             Ok((mut payload, inline_image)) => {
