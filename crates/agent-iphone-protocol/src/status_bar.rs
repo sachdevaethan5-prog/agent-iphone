@@ -60,9 +60,12 @@ const FOCUS: Source = Source {
     process: "donotdisturbd",
     hear: Heard::focus,
 };
-/// How long the two that always say something may be quiet at first, and how long the Wi-Fi's strength is
-/// waited for. What wasn't heard by then keeps its old time.
+/// How long the Wi-Fi's strength is waited for. What wasn't heard by then keeps its old time.
 const LOOK: Duration = Duration::from_secs(12);
+/// How long the two that always say something may be quiet at first. While the phone sleeps the modem was
+/// heard to say nothing for a minute and a half, and ending all of it for that would lose the texts that
+/// come just then.
+const SILENT: Duration = Duration::from_secs(180);
 /// How long the phone may take to answer a question. Its log service answers nobody while it's stuck.
 const ANSWER: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 8000 });
 /// Between two of them, for the phone to be done with the one before.
@@ -517,7 +520,7 @@ impl Door {
         let before = read();
         let mut phone = self.log().await?;
         let silent = async {
-            sleep(LOOK).await;
+            sleep(SILENT).await;
             if read() > before {
                 std::future::pending::<()>().await;
             }
