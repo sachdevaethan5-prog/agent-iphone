@@ -73,6 +73,9 @@ const APART: Duration = Duration::from_millis(500);
 /// Without a look for so long, the battery is asked for: a phone that's gone says nothing, and neither does
 /// one where nothing happens.
 const STILL_THERE: Duration = Duration::from_secs(15 * 60);
+/// How often, at most, the phone is asked whether the one that says the Focus and the texts is still the
+/// same process. Nothing tells when it isn't: it's just never heard again.
+const SAME: Duration = Duration::from_secs(5 * 60);
 /// Whoever wants to see all this asks again every minute. When nobody has for longer, nobody's there to see
 /// it, and the lines aren't listened to until somebody asks.
 const ASKED: Duration = Duration::from_secs(150);
@@ -122,6 +125,8 @@ struct Heard {
     /// Which Focus it was when a notification was judged under this number, "" for none. So one that comes
     /// later says it again.
     modes: BTreeMap<String, Option<Mode>>,
+    /// Who is listened to, by its pid.
+    pids: BTreeMap<String, u32>,
     /// How much was read, for finding out what it costs: lines and bytes.
     read: BTreeMap<&'static str, (u64, u64)>,
 }
@@ -252,6 +257,7 @@ impl Heard {
             "read": self.read.iter().map(|(p, (lines, bytes))| {
                 (p.to_string(), json!({"lines": lines, "bytes": bytes}))
             }).collect::<serde_json::Map<_, _>>(),
+            "pids": self.pids,
         })
     }
 }
@@ -425,6 +431,14 @@ async fn pids(phone: &mut Idevice) -> Result<BTreeMap<String, u32>, IdeviceError
     Ok(list.into_iter().flatten().filter_map(of).collect())
 }
 
+/// Whether the one that says the Focus and the texts is still the process that's listened to.
+fn same(then: &BTreeMap<String, u32>, now: &BTreeMap<String, u32>) -> Result<(), IdeviceError> {
+    match then.get(FOCUS.process) == now.get(FOCUS.process) {
+        true => Ok(()),
+        false => no("another process says the Focus now"),
+    }
+}
+
 /// Listen to one process until it's `done`, or for as long as the phone lets us. That's asked after every
 /// line, with when it was written and its text.
 async fn follow(
@@ -542,6 +556,7 @@ impl Door {
         let [mut one, mut two, mut three] = [self.clone(), self.clone(), self];
         // One that starts again gets another pid. Then this ends, and begins anew when somebody asks.
         let pids = pids(&mut one.log().await?).await?;
+        lock(heard).pids.clone_from(&pids);
         sleep(APART).await;
         let (asks, mut asked) = watch::channel(Instant::now());
 
@@ -585,7 +600,12 @@ impl Door {
         };
         let rest = async {
             let mut looks = true;
+            let mut checked = Instant::now();
             loop {
+                if checked.elapsed() >= SAME {
+                    checked = Instant::now();
+                    same(&pids, &self::pids(&mut three.log().await?).await?)?;
+                }
                 three.ask(heard).await?;
                 tell(lock(heard).json(true));
                 if looks {
@@ -1050,6 +1070,15 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_pids_of_ours_are_kept() {
+        let of = |focus, wifi| {
+            BTreeMap::from([
+                (FOCUS.process.to_string(), focus),
+                (WIFI.process.to_string(), wifi),
+            ])
+        };
+        assert!(same(&of(70, 80), &of(70, 81)).is_ok());
+        // The phone started it again: nobody is heard any more.
+        assert!(same(&of(70, 80), &of(71, 80)).is_err());
         let (mut ours, mut phone) = wire();
         let named = |name: &str| question(&[("ProcessName", name.into())]);
         let list = question(&[
