@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 sachdevaethan5-prog
 //
-// Not part of agent-iphone 0.4.31. Added on 2026-12-25.
+// Not part of agent-iphone 0.4.31. Added on 2026-12-25. Last changed on 2027-01-01.
 
 //! What the phone's status bar shows: how strong each cellular line and the Wi-Fi are, the battery, whose
 //! lines they are, and the Focus that's on.
